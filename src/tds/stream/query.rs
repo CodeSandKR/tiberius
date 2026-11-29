@@ -1,5 +1,5 @@
 use crate::tds::stream::ReceivedToken;
-use crate::{row::ColumnType, Column, Row};
+use crate::{row::ColumnType, Column, Row, TokenInfo};
 use futures_util::{
     ready,
     stream::{BoxStream, Peekable, Stream, StreamExt, TryStreamExt},
@@ -241,6 +241,19 @@ impl<'a> QueryStream<'a> {
         Ok(results.next())
     }
 
+    /// Convert the stream into a stream that also yields the server's
+    /// informational messages (`PRINT`, `RAISERROR` with severity ≤ 10,
+    /// `SET STATISTICS IO/TIME` output, database context changes, …) as
+    /// [`QueryEvent::Message`], in wire order relative to metadata and rows.
+    ///
+    /// The plain `QueryStream` (and `into_results` & co.) keeps skipping them,
+    /// so existing callers are unaffected.
+    ///
+    /// DBerio fork addition; upstream drops INFO tokens.
+    pub fn with_messages(self) -> QueryEventStream<'a> {
+        QueryEventStream { inner: self }
+    }
+
     /// Convert the stream into a stream of rows, skipping metadata items.
     pub fn into_row_stream(self) -> BoxStream<'a, crate::Result<Row>> {
         let s = self.try_filter_map(|item| async {
@@ -373,15 +386,21 @@ impl QueryItem {
     }
 }
 
-impl<'a> Stream for QueryStream<'a> {
-    type Item = crate::Result<QueryItem>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
+impl<'a> QueryStream<'a> {
+    /// Shared poll loop. With `emit_messages`, INFO tokens are yielded as
+    /// [`QueryEvent::Message`]; otherwise they are skipped like every other
+    /// non-result token.
+    fn poll_event(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        emit_messages: bool,
+    ) -> Poll<Option<crate::Result<QueryEvent>>> {
+        let this = self;
 
         loop {
             let token = match ready!(this.token_stream.poll_next_unpin(cx)) {
-                Some(res) => res?,
+                Some(Ok(token)) => token,
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
                 None => return Poll::Ready(None),
             };
 
@@ -404,7 +423,7 @@ impl<'a> Stream for QueryStream<'a> {
                     let query_item =
                         QueryItem::metadata(column_meta, *this.result_set_index.get_or_insert(0));
 
-                    return Poll::Ready(Some(Ok(query_item)));
+                    Poll::Ready(Some(Ok(QueryEvent::Item(query_item))))
                 }
                 ReceivedToken::Row(data) => {
                     let Some(columns) = this.columns.as_ref() else {
@@ -421,11 +440,67 @@ impl<'a> Stream for QueryStream<'a> {
                         result_index,
                     };
 
-                    Poll::Ready(Some(Ok(QueryItem::Row(row))))
+                    Poll::Ready(Some(Ok(QueryEvent::Item(QueryItem::Row(row)))))
+                }
+                ReceivedToken::Info(info) if emit_messages => {
+                    Poll::Ready(Some(Ok(QueryEvent::Message(info))))
                 }
                 _ => continue,
             };
         }
+    }
+}
+
+impl<'a> Stream for QueryStream<'a> {
+    type Item = crate::Result<QueryItem>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            return match ready!(this.poll_event(cx, false)) {
+                Some(Ok(QueryEvent::Item(item))) => Poll::Ready(Some(Ok(item))),
+                // Unreachable with `emit_messages = false`; skip defensively.
+                Some(Ok(QueryEvent::Message(_))) => continue,
+                Some(Err(e)) => Poll::Ready(Some(Err(e))),
+                None => Poll::Ready(None),
+            };
+        }
+    }
+}
+
+/// An item of a [`QueryEventStream`]: result data or a server message.
+#[derive(Debug)]
+pub enum QueryEvent {
+    /// Result metadata or a row, exactly as yielded by [`QueryStream`].
+    Item(QueryItem),
+    /// An informational message from the server (`PRINT` etc.).
+    Message(TokenInfo),
+}
+
+/// A [`QueryStream`] that also yields server informational messages, created
+/// with [`QueryStream::with_messages`].
+///
+/// Like `QueryStream`, it must be polled empty (or dropped and the request
+/// cancelled) before the next request on the same [`Client`].
+///
+/// [`Client`]: crate::Client
+pub struct QueryEventStream<'a> {
+    inner: QueryStream<'a>,
+}
+
+impl<'a> Debug for QueryEventStream<'a> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryEventStream")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl<'a> Stream for QueryEventStream<'a> {
+    type Item = crate::Result<QueryEvent>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().inner.poll_event(cx, true)
     }
 }
 
@@ -456,6 +531,65 @@ mod tests {
     async fn collect(items: Vec<QueryItem>) -> Vec<Vec<Row>> {
         let stream = stream::iter(items.into_iter().map(Ok::<_, crate::error::Error>));
         collect_results(stream).await.expect("collect_results")
+    }
+
+    fn info(number: u32, message: &str) -> ReceivedToken {
+        ReceivedToken::Info(TokenInfo {
+            number,
+            state: 1,
+            class: 0,
+            message: message.to_string(),
+            server: "srv".to_string(),
+            procedure: String::new(),
+            line: 1,
+        })
+    }
+
+    fn token_stream(tokens: Vec<ReceivedToken>) -> QueryStream<'static> {
+        QueryStream::new(Box::pin(stream::iter(
+            tokens.into_iter().map(Ok::<_, crate::error::Error>),
+        )))
+    }
+
+    #[tokio::test]
+    async fn plain_stream_skips_info_messages() {
+        let s = token_stream(vec![info(0, "hello"), info(5701, "ctx")]);
+        let items: Vec<QueryItem> = s.try_collect().await.unwrap();
+        assert!(items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn with_messages_yields_info_in_order() {
+        let s = token_stream(vec![info(0, "first"), info(50000, "second")]).with_messages();
+        let events: Vec<QueryEvent> = s.try_collect().await.unwrap();
+        let msgs: Vec<(u32, String)> = events
+            .into_iter()
+            .map(|e| match e {
+                QueryEvent::Message(m) => (m.number(), m.message().to_string()),
+                QueryEvent::Item(i) => panic!("unexpected item {i:?}"),
+            })
+            .collect();
+        assert_eq!(
+            msgs,
+            vec![(0, "first".to_string()), (50000, "second".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_messages_keeps_order_with_rows() {
+        // A row before metadata is a protocol error; messages before it must
+        // still be delivered first, then the error.
+        let s = token_stream(vec![
+            info(0, "before"),
+            ReceivedToken::Row(TokenRow::new()),
+        ])
+        .with_messages();
+        let mut s = Box::pin(s);
+        match s.try_next().await.unwrap() {
+            Some(QueryEvent::Message(m)) => assert_eq!(m.message(), "before"),
+            other => panic!("expected message, got {other:?}"),
+        }
+        assert!(s.try_next().await.is_err());
     }
 
     #[tokio::test]

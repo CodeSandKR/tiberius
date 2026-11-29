@@ -21,7 +21,7 @@ use tokio_rustls::{
             danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
             WantsClientCert,
         },
-        crypto::{aws_lc_rs, CryptoProvider},
+        crypto::CryptoProvider,
         pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime},
         ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as RustlsError, RootCertStore,
         SignatureScheme,
@@ -168,7 +168,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsStream<S> {
     pub(super) async fn new(config: &Config, stream: S) -> crate::Result<Self> {
         event!(Level::DEBUG, "Performing a TLS handshake");
 
-        let provider = resolve_crypto_provider(CryptoProvider::get_default().cloned());
+        let provider = resolve_crypto_provider(CryptoProvider::get_default().cloned())?;
 
         // Negotiate the best available protocol version (TLS 1.2 or 1.3), the
         // same policy as upstream's previous `with_safe_defaults()`.
@@ -265,25 +265,57 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncWrite for TlsStream<S> {
     }
 }
 
+/// The crate's built-in fallback `CryptoProvider`, chosen at compile time:
+///
+/// * `rustls-ring` → *ring* (preferred when enabled: it is the explicit choice
+///   of a build that wants to avoid the aws-lc-rs C toolchain),
+/// * otherwise `rustls` → aws-lc-rs (upstream behaviour),
+/// * `rustls-core` alone → none; the application must install a process-wide
+///   default with `CryptoProvider::install_default`.
+///
+/// DBerio fork: upstream hard-wires the aws-lc-rs fallback, which forces the
+/// aws-lc-sys C build (cmake/NASM) on every consumer even when the
+/// application installs *ring* itself.
+fn builtin_crypto_provider() -> Option<CryptoProvider> {
+    #[cfg(feature = "rustls-ring")]
+    {
+        return Some(tokio_rustls::rustls::crypto::ring::default_provider());
+    }
+    #[cfg(all(feature = "rustls", not(feature = "rustls-ring")))]
+    {
+        return Some(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// Resolve the rustls `CryptoProvider`: honour a process-installed default
-/// (`CryptoProvider::install_default`) if present, otherwise fall back to
-/// aws-lc-rs.
-fn resolve_crypto_provider(installed: Option<Arc<CryptoProvider>>) -> Arc<CryptoProvider> {
-    match installed {
+/// (`CryptoProvider::install_default`) if present, otherwise fall back to the
+/// feature-selected built-in provider (see [`builtin_crypto_provider`]).
+fn resolve_crypto_provider(
+    installed: Option<Arc<CryptoProvider>>,
+) -> crate::Result<Arc<CryptoProvider>> {
+    if let Some(provider) = installed {
+        event!(
+            Level::DEBUG,
+            "Using process-installed rustls CryptoProvider"
+        );
+        return Ok(provider);
+    }
+    match builtin_crypto_provider() {
         Some(provider) => {
             event!(
                 Level::DEBUG,
-                "Using process-installed rustls CryptoProvider"
+                "No process-installed CryptoProvider; using the built-in default"
             );
-            provider
+            Ok(Arc::new(provider))
         }
-        None => {
-            event!(
-                Level::DEBUG,
-                "No process-installed CryptoProvider; using the aws-lc-rs default"
-            );
-            Arc::new(aws_lc_rs::default_provider())
-        }
+        None => Err(crate::Error::Tls(
+            "no rustls CryptoProvider available: install one with \
+             `CryptoProvider::install_default`, or enable the `rustls` (aws-lc-rs) \
+             or `rustls-ring` (ring) feature"
+                .to_string(),
+        )),
     }
 }
 
@@ -499,23 +531,56 @@ mod tests {
         }
     }
 
+    /// Provider for tests that need real crypto. Test runs enable `rustls` or
+    /// `rustls-ring`; with `rustls-core` alone these tests are skipped.
+    #[cfg(any(feature = "rustls", feature = "rustls-ring"))]
+    fn test_provider() -> CryptoProvider {
+        builtin_crypto_provider().expect("a built-in provider is compiled in")
+    }
+
+    #[cfg(any(feature = "rustls", feature = "rustls-ring"))]
     #[test]
     fn resolve_crypto_provider_honours_installed() {
-        let installed = Arc::new(aws_lc_rs::default_provider());
-        let got = resolve_crypto_provider(Some(installed.clone()));
+        let installed = Arc::new(test_provider());
+        let got = resolve_crypto_provider(Some(installed.clone())).unwrap();
         assert!(
             Arc::ptr_eq(&got, &installed),
             "an installed CryptoProvider must be used as-is"
         );
     }
 
+    #[cfg(any(feature = "rustls", feature = "rustls-ring"))]
     #[test]
-    fn resolve_crypto_provider_falls_back_to_aws_lc_rs() {
-        let got = resolve_crypto_provider(None);
+    fn resolve_crypto_provider_falls_back_to_builtin() {
+        let got = resolve_crypto_provider(None).unwrap();
         assert!(
             !got.cipher_suites.is_empty(),
-            "the aws-lc-rs fallback must provide cipher suites"
+            "the built-in fallback must provide cipher suites"
         );
+    }
+
+    /// With `rustls-ring`, the fallback must be *ring*, even if `rustls`
+    /// (aws-lc-rs) is also enabled by another feature.
+    #[cfg(feature = "rustls-ring")]
+    #[test]
+    fn rustls_ring_feature_selects_ring() {
+        let ring = tokio_rustls::rustls::crypto::ring::default_provider();
+        let got = resolve_crypto_provider(None).unwrap();
+        let names = |p: &CryptoProvider| {
+            p.cipher_suites
+                .iter()
+                .map(|c| format!("{:?}", c.suite()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&got), names(&ring));
+        assert_eq!(got.kx_groups.len(), ring.kx_groups.len());
+    }
+
+    #[cfg(not(any(feature = "rustls", feature = "rustls-ring")))]
+    #[test]
+    fn resolve_crypto_provider_without_builtin_is_an_error() {
+        let err = resolve_crypto_provider(None).unwrap_err();
+        assert!(err.to_string().contains("CryptoProvider"), "{err}");
     }
 
     #[test]
@@ -916,6 +981,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "rustls", feature = "rustls-ring"))]
     #[test]
     fn default_verifier_rejects_untrusted_certificate() {
         // Security-preserving invariant: with no explicit opt-in, a *well-formed*
@@ -938,7 +1004,7 @@ mod tests {
         // deliberately absent, so `leaf` cannot chain to anything trusted.
         roots.add(leaf.clone()).unwrap();
 
-        let provider = Arc::new(aws_lc_rs::default_provider());
+        let provider = Arc::new(test_provider());
         let verifier = tokio_rustls::rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),
             provider,

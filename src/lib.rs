@@ -203,7 +203,7 @@
 #[cfg(all(
     feature = "tds80",
     not(any(
-        feature = "rustls",
+        feature = "rustls-core",
         feature = "native-tls",
         feature = "vendored-openssl"
     ))
@@ -245,11 +245,11 @@ pub use tds::{
     codec::{
         AltMetaDataColumn, BaseMetaDataColumn, BulkLoadRequest, ColumnData, ColumnFlag,
         FixedLenType, IntoRow, IsolationLevel, MetaDataColumn, TokenAltMetaData, TokenAltRow,
-        TokenRow, TypeInfo, TypeLength, VarLenContext, VarLenType,
+        TokenInfo, TokenRow, TypeInfo, TypeLength, VarLenContext, VarLenType,
     },
     collation::Collation,
     numeric,
-    stream::{CommandReturnValue, CommandStream, QueryStream},
+    stream::{CommandReturnValue, CommandStream, QueryEvent, QueryEventStream, QueryStream},
     time, xml, EncryptionLevel,
 };
 pub use to_sql::{IntoSql, ToSql};

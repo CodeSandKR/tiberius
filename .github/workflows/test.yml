@@ -82,6 +82,10 @@ jobs:
       # lints land, matching the advisory `clippy` job above.)
       - name: Unit tests (rustls)
         run: cargo test --no-default-features --features rustls,chrono,time,tds73 --lib
+      - name: Unit tests (rustls-ring, DBerio fork)
+        run: cargo test --no-default-features --features rustls-ring,chrono,time,tds73 --lib
+      - name: Unit tests (rustls-core, no provider)
+        run: cargo test --no-default-features --features rustls-core,tds73 --lib
       - name: Unit tests (rustls-webpki-roots)
         run: cargo test --no-default-features --features rustls-webpki-roots,chrono,time,tds73 --lib
 

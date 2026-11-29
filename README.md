@@ -1,3 +1,20 @@
+> ## DBerio 용 포크 (CodeSandKR/tiberius)
+>
+> 이 저장소는 [tiberius](https://github.com/prisma/tiberius) v0.13.0 을 DB GUI 클라이언트 **DBerio** 에 쓰려고 포크한 것입니다. 원 저작자와 라이선스(MIT / Apache-2.0, `LICENSE-MIT.txt`·`LICENSE-APACHE.txt`)는 그대로입니다. 작업 가지는 `dberio` 입니다. 상류에 PR 은 내지 않습니다.
+>
+> 바뀐 점 (v0.13.0 대비)
+>
+> 1. **rustls 암호 프로바이더를 고를 수 있게** — `tokio-rustls` 를 기본 피처 없이 받고, rustls 피처를 셋으로 나눴습니다.
+>    - `rustls-core`: 프로바이더 없는 rustls 백엔드(앱이 `CryptoProvider::install_default` 로 먼저 설치)
+>    - `rustls`: 상류와 같음(aws-lc-rs 를 기본 프로바이더로)
+>    - `rustls-ring`: *ring* 을 기본 프로바이더로 — **aws-lc-sys(C 빌드, cmake·NASM) 가 딸려 오지 않습니다**
+>    - 설치된 프로세스 기본 프로바이더가 있으면 그것을 먼저 씁니다(상류와 같음). 둘 다 없으면 연결 때 `Error::Tls` 로 알립니다.
+> 2. **서버 정보 메시지(INFO 토큰) 전달** — 상류는 `PRINT`·`RAISERROR`(심각도 ≤ 10)·`SET STATISTICS IO/TIME` 출력을 디코드한 뒤 버립니다. `QueryStream::with_messages()` 가 이것을 `QueryEvent::Message(TokenInfo)` 로 행·메타데이터와 같은 순서로 내줍니다. 기존 `QueryStream`·`into_results` 등은 그대로(메시지 건너뜀)이라 다른 사용처는 바뀌지 않습니다. `TokenInfo` 에 `number()`·`class()`·`message()`·`procedure()`·`line()` 등 읽기 함수를 붙였습니다.
+>
+> ---
+>
+> **Fork for DBerio.** Based on tiberius v0.13.0, branch `dberio`; original authors and MIT/Apache-2.0 license unchanged; no upstream PRs. Changes: (1) the rustls backend no longer forces aws-lc-rs — new `rustls-core` (no provider) and `rustls-ring` (ring fallback) features, `rustls` keeps upstream behaviour; (2) server INFO messages (`PRINT`, low-severity `RAISERROR`, `SET STATISTICS` output) are surfaced via `QueryStream::with_messages()` as `QueryEvent::Message(TokenInfo)`, the plain stream is unchanged.
+
 # Tiberius
 [![crates.io](https://meritbadge.herokuapp.com/tiberius)](https://crates.io/crates/tiberius)
 [![docs.rs](https://docs.rs/tiberius/badge.svg)](https://docs.rs/tiberius)

@@ -1,5 +1,10 @@
 # Changes
 
+## DBerio fork (branch `dberio`, based on 0.13.0)
+
+- rustls backend split into `rustls-core` (no built-in crypto provider), `rustls` (aws-lc-rs fallback, upstream behaviour) and `rustls-ring` (ring fallback, no aws-lc-sys C build). `tokio-rustls` is now pulled without default features.
+- `QueryStream::with_messages()` → `QueryEventStream` yielding `QueryEvent::{Item, Message}`; `TokenInfo` is public with accessors. Plain `QueryStream` behaviour is unchanged.
+
 ## Version 0.13.0
 
 - feat: TLS trust configuration is revamped around two orthogonal axes plus a

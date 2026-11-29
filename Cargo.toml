@@ -136,9 +136,14 @@ optional = true
 version = "2"
 optional = true
 
+# DBerio fork: no default features, so the crypto provider (aws-lc-rs or ring)
+# is chosen by this crate's `rustls` / `rustls-ring` features below instead of
+# always dragging in aws-lc-sys (a C build needing cmake/NASM).
 [dependencies.tokio-rustls]
 version = "0.26.4"
 optional = true
+default-features = false
+features = ["logging", "tls12"]
 
 [dependencies.rustls-native-certs]
 version = "0.8"
@@ -248,7 +253,14 @@ sql-browser-tokio = ["tokio", "tokio-util"]
 sql-browser-smol = ["async-io", "async-net", "futures-lite"]
 integrated-auth-gssapi = ["libgssapi"]
 bigdecimal = ["bigdecimal_"]
-rustls = ["tokio-rustls", "tokio-util", "rustls-native-certs", "rustls-webpki", "rustls-pki-types"]
+# DBerio fork: the rustls backend is split in three.
+# `rustls-core` — the backend without a built-in crypto provider (the
+#   application must call `CryptoProvider::install_default` first).
+# `rustls` — upstream behaviour: rustls-core + aws-lc-rs fallback provider.
+# `rustls-ring` — rustls-core + *ring* fallback provider; no aws-lc-sys C build.
+rustls-core = ["tokio-rustls", "tokio-util", "rustls-native-certs", "rustls-webpki", "rustls-pki-types"]
+rustls = ["rustls-core", "tokio-rustls/aws_lc_rs"]
+rustls-ring = ["rustls-core", "tokio-rustls/ring"]
 # Bundle a compiled-in snapshot of Mozilla's root CA store, selectable via
 # `Config::trust_webpki_roots()` (rustls only). Implies `rustls`; the bundled
 # roots are a pinned snapshot that goes stale without dependency updates.

@@ -1,11 +1,15 @@
 use super::token_error::decode_error_info_body;
 use crate::SqlReadBytes;
 
-// Fields are decoded from the INFO token and logged at DEBUG on receipt, but
-// are not otherwise read; retained for `Debug` diagnostics and future surfacing
-// of server informational messages to callers.
-#[allow(dead_code)]
-#[derive(Debug)]
+/// An informational message from the server (INFO token, MS-TDS §2.2.7.13):
+/// `PRINT` output, `RAISERROR` with severity ≤ 10, `SET STATISTICS IO/TIME`
+/// output, "Changed database context to …" and similar.
+///
+/// DBerio fork: surfaced to callers through [`QueryStream::with_messages`];
+/// upstream decodes and drops it.
+///
+/// [`QueryStream::with_messages`]: crate::QueryStream::with_messages
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenInfo {
     /// info number
     pub(crate) number: u32,
@@ -38,6 +42,42 @@ impl TokenInfo {
             procedure: body.procedure,
             line: body.line,
         })
+    }
+
+    /// The message number (e.g. `0` for `PRINT`, `5701` for a database
+    /// context change).
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    /// The message state.
+    pub fn state(&self) -> u8 {
+        self.state
+    }
+
+    /// The severity class (`0..=10` for informational messages).
+    pub fn class(&self) -> u8 {
+        self.class
+    }
+
+    /// The message text.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The name of the server that sent the message.
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// The stored procedure or RPC that raised the message, if any.
+    pub fn procedure(&self) -> &str {
+        &self.procedure
+    }
+
+    /// The line number in the batch or procedure.
+    pub fn line(&self) -> u32 {
+        self.line
     }
 }
 
