@@ -10,6 +10,7 @@
 >    - `rustls-ring`: *ring* 을 기본 프로바이더로 — **aws-lc-sys(C 빌드, cmake·NASM) 가 딸려 오지 않습니다**
 >    - 설치된 프로세스 기본 프로바이더가 있으면 그것을 먼저 씁니다(상류와 같음). 둘 다 없으면 연결 때 `Error::Tls` 로 알립니다.
 > 2. **서버 정보 메시지(INFO 토큰) 전달** — 상류는 `PRINT`·`RAISERROR`(심각도 ≤ 10)·`SET STATISTICS IO/TIME` 출력을 디코드한 뒤 버립니다. `QueryStream::with_messages()` 가 이것을 `QueryEvent::Message(TokenInfo)` 로 행·메타데이터와 같은 순서로 내줍니다. 기존 `QueryStream`·`into_results` 등은 그대로(메시지 건너뜀)이라 다른 사용처는 바뀌지 않습니다. `TokenInfo` 에 `number()`·`class()`·`message()`·`procedure()`·`line()` 등 읽기 함수를 붙였습니다.
+>    - `Client::simple_query_events()` — 첫 결과셋 **앞** 의 메시지(`PRINT 'a'; SELECT 1`)와 결과셋 없는 배치의 메시지까지 놓치지 않도록, 아무것도 미리 읽지 않고 첫 토큰부터 내줍니다. 문장마다 `QueryEvent::Done(DoneKind, TokenDone)` 도 내주며 `TokenDone::row_count()` 로 영향 행 수를 읽습니다.
 >
 > ---
 >

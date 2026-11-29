@@ -1,5 +1,5 @@
 use crate::tds::stream::ReceivedToken;
-use crate::{row::ColumnType, Column, Row, TokenInfo};
+use crate::{row::ColumnType, tds::codec::TokenDone, Column, Row, TokenInfo};
 use futures_util::{
     ready,
     stream::{BoxStream, Peekable, Stream, StreamExt, TryStreamExt},
@@ -445,6 +445,15 @@ impl<'a> QueryStream<'a> {
                 ReceivedToken::Info(info) if emit_messages => {
                     Poll::Ready(Some(Ok(QueryEvent::Message(info))))
                 }
+                ReceivedToken::Done(done) if emit_messages => {
+                    Poll::Ready(Some(Ok(QueryEvent::Done(DoneKind::Done, done))))
+                }
+                ReceivedToken::DoneInProc(done) if emit_messages => {
+                    Poll::Ready(Some(Ok(QueryEvent::Done(DoneKind::InProc, done))))
+                }
+                ReceivedToken::DoneProc(done) if emit_messages => {
+                    Poll::Ready(Some(Ok(QueryEvent::Done(DoneKind::Proc, done))))
+                }
                 _ => continue,
             };
         }
@@ -460,7 +469,7 @@ impl<'a> Stream for QueryStream<'a> {
             return match ready!(this.poll_event(cx, false)) {
                 Some(Ok(QueryEvent::Item(item))) => Poll::Ready(Some(Ok(item))),
                 // Unreachable with `emit_messages = false`; skip defensively.
-                Some(Ok(QueryEvent::Message(_))) => continue,
+                Some(Ok(QueryEvent::Message(_) | QueryEvent::Done(..))) => continue,
                 Some(Err(e)) => Poll::Ready(Some(Err(e))),
                 None => Poll::Ready(None),
             };
@@ -475,6 +484,20 @@ pub enum QueryEvent {
     Item(QueryItem),
     /// An informational message from the server (`PRINT` etc.).
     Message(TokenInfo),
+    /// A statement finished; [`TokenDone::row_count`] is the affected or
+    /// returned row count when the server reported one.
+    Done(DoneKind, TokenDone),
+}
+
+/// Which DONE token closed a statement (MS-TDS §2.2.7.6–8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneKind {
+    /// `DONE` — a statement of the batch.
+    Done,
+    /// `DONEINPROC` — a statement inside a stored procedure.
+    InProc,
+    /// `DONEPROC` — a stored procedure call.
+    Proc,
 }
 
 /// A [`QueryStream`] that also yields server informational messages, created
@@ -566,13 +589,35 @@ mod tests {
             .into_iter()
             .map(|e| match e {
                 QueryEvent::Message(m) => (m.number(), m.message().to_string()),
-                QueryEvent::Item(i) => panic!("unexpected item {i:?}"),
+                other => panic!("unexpected event {other:?}"),
             })
             .collect();
         assert_eq!(
             msgs,
             vec![(0, "first".to_string()), (50000, "second".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn with_messages_yields_done_counts_and_plain_stream_skips_them() {
+        let s = token_stream(vec![
+            info(0, "a"),
+            ReceivedToken::Done(TokenDone::default()),
+        ]);
+        let items: Vec<QueryItem> = s.try_collect().await.unwrap();
+        assert!(items.is_empty());
+
+        let s = token_stream(vec![
+            info(0, "a"),
+            ReceivedToken::DoneInProc(TokenDone::default()),
+        ])
+        .with_messages();
+        let events: Vec<QueryEvent> = s.try_collect().await.unwrap();
+        assert!(matches!(events[0], QueryEvent::Message(_)));
+        match &events[1] {
+            QueryEvent::Done(DoneKind::InProc, d) => assert_eq!(d.row_count(), None),
+            other => panic!("expected done, got {other:?}"),
+        }
     }
 
     #[tokio::test]

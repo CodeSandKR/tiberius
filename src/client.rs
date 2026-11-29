@@ -294,6 +294,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         Ok(result)
     }
 
+    /// Like [`simple_query`], but returns a [`QueryEventStream`] that yields
+    /// **every** server message and DONE count in wire order, including those
+    /// before the first result set (`PRINT 'a'; SELECT 1`) and in batches that
+    /// return no result set at all.
+    ///
+    /// Unlike `simple_query`, nothing is consumed before returning: the stream
+    /// starts at the first token, so long-running batches can be observed (and
+    /// cancelled with [`cancel_query`] after dropping the stream) from the start.
+    ///
+    /// DBerio fork addition.
+    ///
+    /// [`simple_query`]: Client::simple_query
+    /// [`cancel_query`]: Client::cancel_query
+    /// [`QueryEventStream`]: crate::QueryEventStream
+    pub async fn simple_query_events<'a, 'b>(
+        &'a mut self,
+        query: impl Into<Cow<'b, str>>,
+    ) -> crate::Result<crate::QueryEventStream<'a>>
+    where
+        'a: 'b,
+    {
+        self.connection.flush_stream().await?;
+
+        let req = BatchRequest::new(query, self.connection.context().transaction_descriptor());
+
+        let id = self.connection.context_mut().next_packet_id();
+        self.connection.send(PacketHeader::batch(id), req).await?;
+
+        let ts = TokenStream::new(&mut self.connection);
+
+        Ok(QueryStream::new(ts.try_unfold()).with_messages())
+    }
+
     /// Execute a `BULK INSERT` statement, efficiently storing a large number of
     /// rows to a specified table. Note: make sure the input row follows the same
     /// schema as the table, otherwise calling `send()` will return an error.

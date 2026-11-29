@@ -4,6 +4,7 @@
 
 - rustls backend split into `rustls-core` (no built-in crypto provider), `rustls` (aws-lc-rs fallback, upstream behaviour) and `rustls-ring` (ring fallback, no aws-lc-sys C build). `tokio-rustls` is now pulled without default features.
 - `QueryStream::with_messages()` → `QueryEventStream` yielding `QueryEvent::{Item, Message}`; `TokenInfo` is public with accessors. Plain `QueryStream` behaviour is unchanged.
+- `Client::simple_query_events()` streams from the first token (no pre-metadata skipping, so messages before the first result set are kept) and yields `QueryEvent::Done(DoneKind, TokenDone)`; `TokenDone::{row_count, has_more, is_error, acknowledges_attention}` are public.
 
 ## Version 0.13.0
 

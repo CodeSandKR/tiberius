@@ -71,6 +71,30 @@ impl TokenDone {
         self.status.contains(DoneStatus::Attention)
     }
 
+    /// The affected/returned row count, only when the server marked it valid
+    /// (`DONE_COUNT`). DBerio fork: public accessor.
+    pub fn row_count(&self) -> Option<u64> {
+        self.status
+            .contains(DoneStatus::Count)
+            .then_some(self.done_rows)
+    }
+
+    /// `true` when more DONE tokens follow in this response (`DONE_MORE`).
+    pub fn has_more(&self) -> bool {
+        self.status.contains(DoneStatus::More)
+    }
+
+    /// `true` when the statement this DONE closes ended in error
+    /// (`DONE_ERROR` or `DONE_SRVERROR`).
+    pub fn is_error(&self) -> bool {
+        self.status.contains(DoneStatus::Error) || self.status.contains(DoneStatus::SrvError)
+    }
+
+    /// `true` when this DONE acknowledges a client Attention (cancel).
+    pub fn acknowledges_attention(&self) -> bool {
+        self.is_attention()
+    }
+
     pub(crate) fn rows(&self) -> u64 {
         // The row count is only meaningful when the DONE_COUNT status bit is
         // set (MS-TDS §2.2.7.6); otherwise the field is not a valid count.

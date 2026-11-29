@@ -245,11 +245,11 @@ pub use tds::{
     codec::{
         AltMetaDataColumn, BaseMetaDataColumn, BulkLoadRequest, ColumnData, ColumnFlag,
         FixedLenType, IntoRow, IsolationLevel, MetaDataColumn, TokenAltMetaData, TokenAltRow,
-        TokenInfo, TokenRow, TypeInfo, TypeLength, VarLenContext, VarLenType,
+        TokenDone, TokenInfo, TokenRow, TypeInfo, TypeLength, VarLenContext, VarLenType,
     },
     collation::Collation,
     numeric,
-    stream::{CommandReturnValue, CommandStream, QueryEvent, QueryEventStream, QueryStream},
+    stream::{CommandReturnValue, CommandStream, DoneKind, QueryEvent, QueryEventStream, QueryStream},
     time, xml, EncryptionLevel,
 };
 pub use to_sql::{IntoSql, ToSql};
