@@ -83,6 +83,17 @@ where
     ///
     /// [`ensure_not_poisoned`]: Self::ensure_not_poisoned
     command_desync: Arc<AtomicBool>,
+    /// Token-boundary bookmark (DBerio fork). `Some(n)` while a token is being
+    /// decoded: the first `n` bytes of `buf` were already handed to the decoder
+    /// for that token but are *kept* in `buf` until the token completes. If the
+    /// decoding future is dropped part-way (a result stream dropped by
+    /// `select!` / a timeout to cancel the request), those bytes are not lost:
+    /// [`rewind_partial_token`] puts the read position back at the start of the
+    /// token so the Attention drain decodes whole tokens instead of reading the
+    /// middle of a row as a token header. `None` between tokens.
+    ///
+    /// [`rewind_partial_token`]: Self::rewind_partial_token
+    token_read: Option<usize>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Debug for Connection<S> {
@@ -175,6 +186,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             buf: BytesMut::new(),
             poisoned: false,
             command_desync: Arc::new(AtomicBool::new(false)),
+            token_read: None,
         };
 
         let fed_auth_required = matches!(config.auth, AuthMethod::AADToken(_));
@@ -457,7 +469,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         self.flush_sink().await?;
         self.poisoned = false;
 
+        // DBerio fork: a result stream dropped mid-token (the usual way to get
+        // `&mut Client` back for this call) leaves the decoder inside a token.
+        // Restart at that token's first byte so the drain below walks whole
+        // tokens; without this it would read row bytes as token headers and
+        // could "find" a DONE_ATTN inside data, or never find it.
+        self.rewind_partial_token();
+
         TokenStream::new(self).flush_done_attention().await
+    }
+
+    /// Marks the start of a token: bytes handed out from now on stay in `buf`
+    /// until [`end_token`](Self::end_token). See the `token_read` field.
+    ///
+    /// Called between tokens `token_read` is `None`. If it is still `Some`, the
+    /// previous token's decode was abandoned part-way; starting again at
+    /// offset 0 resumes at that token's first byte instead of in its middle.
+    pub(crate) fn begin_token(&mut self) {
+        self.token_read = Some(0);
+    }
+
+    /// The token started by [`begin_token`](Self::begin_token) was decoded (or
+    /// failed to decode): drop its bytes for good.
+    pub(crate) fn end_token(&mut self) {
+        if let Some(read) = self.token_read.take() {
+            let _ = self.buf.split_to(read);
+        }
+    }
+
+    /// Moves the read position back to the first byte of a token whose decode
+    /// was abandoned part-way (its future was dropped). Returns `true` if a
+    /// partly-read token was rewound, `false` if the connection was already at
+    /// a token boundary.
+    pub(crate) fn rewind_partial_token(&mut self) -> bool {
+        matches!(self.token_read.take(), Some(read) if read > 0)
     }
 
     /// Cleans the packet stream from previous use. It is important to use the
@@ -479,6 +524,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         // if a previous result stream was dropped part-way through a value
         // (the lost bytes belonged to a packet we are discarding anyway).
         self.buf.truncate(0);
+        self.token_read = None;
 
         if self.flushed {
             return Ok(());
@@ -513,7 +559,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// True if the underlying stream has no more data and is consumed
     /// completely.
     pub fn is_eof(&self) -> bool {
-        self.flushed && self.buf.is_empty()
+        self.flushed && self.buf.len() <= self.token_read.unwrap_or(0)
     }
 
     /// A message sent by the client to set up context for login. The server
@@ -897,6 +943,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     buf: BytesMut::new(),
                     poisoned: false,
                     command_desync,
+                    token_read: None,
                 })
             }
         }
@@ -943,7 +990,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             buf: BytesMut::new(),
             poisoned,
             command_desync: Arc::new(AtomicBool::new(false)),
+            token_read: None,
         }
+    }
+
+    /// Puts a test connection in the state a real one is in after login: the
+    /// previous response was read to its end, so the next request does not
+    /// wait in `flush_stream` for an end-of-message.
+    pub(crate) fn test_mark_idle(&mut self) {
+        self.flushed = true;
+    }
+
+    /// The last token decode was abandoned part-way (its bytes are kept for
+    /// [`rewind_partial_token`](Self::rewind_partial_token)).
+    pub(crate) fn is_mid_token(&self) -> bool {
+        matches!(self.token_read, Some(read) if read > 0)
     }
 }
 
@@ -1227,15 +1288,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> futures_util::io::AsyncRead for C
     ) -> Poll<io::Result<usize>> {
         let mut this = self.get_mut();
         let size = buf.len();
+        // Bytes already handed out for the token being decoded stay at the
+        // front of `buf` (see the `token_read` field); read after them.
+        let start = this.token_read.unwrap_or(0);
 
-        if this.buf.len() < size {
+        if this.buf.len() - start < size {
             while let Some(item) = ready!(Pin::new(&mut this).try_poll_next(cx)) {
                 match item {
                     Ok(packet) => {
                         let (_, payload) = packet.into_parts();
                         this.buf.extend(payload);
 
-                        if this.buf.len() >= size {
+                        if this.buf.len() - start >= size {
                             break;
                         }
                     }
@@ -1249,7 +1313,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> futures_util::io::AsyncRead for C
             }
 
             // Got EOF before having all the data.
-            if this.buf.len() < size {
+            if this.buf.len() - start < size {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "No more packets in the wire",
@@ -1257,7 +1321,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> futures_util::io::AsyncRead for C
             }
         }
 
-        buf.copy_from_slice(this.buf.split_to(size).as_ref());
+        match this.token_read.as_mut() {
+            Some(read) => {
+                buf.copy_from_slice(&this.buf[start..start + size]);
+                *read += size;
+            }
+            None => buf.copy_from_slice(this.buf.split_to(size).as_ref()),
+        }
         Poll::Ready(Ok(size))
     }
 }

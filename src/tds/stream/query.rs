@@ -1,5 +1,9 @@
 use crate::tds::stream::ReceivedToken;
-use crate::{row::ColumnType, tds::codec::TokenDone, Column, Row, TokenInfo};
+use crate::{
+    row::ColumnType,
+    tds::codec::{TokenDone, TokenError},
+    Column, Row, TokenInfo,
+};
 use futures_util::{
     ready,
     stream::{BoxStream, Peekable, Stream, StreamExt, TryStreamExt},
@@ -251,7 +255,10 @@ impl<'a> QueryStream<'a> {
     ///
     /// DBerio fork addition; upstream drops INFO tokens.
     pub fn with_messages(self) -> QueryEventStream<'a> {
-        QueryEventStream { inner: self }
+        QueryEventStream {
+            inner: self,
+            yielded_error: false,
+        }
     }
 
     /// Convert the stream into a stream of rows, skipping metadata items.
@@ -454,6 +461,9 @@ impl<'a> QueryStream<'a> {
                 ReceivedToken::DoneProc(done) if emit_messages => {
                     Poll::Ready(Some(Ok(QueryEvent::Done(DoneKind::Proc, done))))
                 }
+                ReceivedToken::Error(error) if emit_messages => {
+                    Poll::Ready(Some(Ok(QueryEvent::Error(error))))
+                }
                 _ => continue,
             };
         }
@@ -469,7 +479,9 @@ impl<'a> Stream for QueryStream<'a> {
             return match ready!(this.poll_event(cx, false)) {
                 Some(Ok(QueryEvent::Item(item))) => Poll::Ready(Some(Ok(item))),
                 // Unreachable with `emit_messages = false`; skip defensively.
-                Some(Ok(QueryEvent::Message(_) | QueryEvent::Done(..))) => continue,
+                Some(Ok(QueryEvent::Message(_) | QueryEvent::Done(..) | QueryEvent::Error(_))) => {
+                    continue
+                }
                 Some(Err(e)) => Poll::Ready(Some(Err(e))),
                 None => Poll::Ready(None),
             };
@@ -487,6 +499,14 @@ pub enum QueryEvent {
     /// A statement finished; [`TokenDone::row_count`] is the affected or
     /// returned row count when the server reported one.
     Done(DoneKind, TokenDone),
+    /// A server error (ERROR token), in wire order. SQL Server keeps running
+    /// the rest of a batch after most statement-level errors, so one batch can
+    /// report several; each is yielded here. See [`QueryEventStream`] for how
+    /// the stream ends after them.
+    ///
+    /// DBerio fork addition; the plain [`QueryStream`] still reports only the
+    /// first error, as `Err` at the end.
+    Error(TokenError),
 }
 
 /// Which DONE token closed a statement (MS-TDS §2.2.7.6–8).
@@ -506,9 +526,28 @@ pub enum DoneKind {
 /// Like `QueryStream`, it must be polled empty (or dropped and the request
 /// cancelled) before the next request on the same [`Client`].
 ///
+/// # Server errors
+///
+/// Every ERROR token is yielded as [`QueryEvent::Error`] at its place in the
+/// stream, and the stream then **ends normally** (`None`) — the trailing
+/// `Err(Error::Server(first error))` that `QueryStream` ends with is not
+/// repeated, because that error has already been yielded as an event.
+/// Transport, protocol and timeout failures still end the stream with `Err`.
+///
+/// # Cancelling
+///
+/// Drop the stream (it may be in the middle of a token) and call
+/// [`Client::cancel_query`]; the client resumes decoding at the start of the
+/// abandoned token and drains up to the Attention acknowledgement, so the
+/// connection stays usable.
+///
 /// [`Client`]: crate::Client
+/// [`Client::cancel_query`]: crate::Client::cancel_query
 pub struct QueryEventStream<'a> {
     inner: QueryStream<'a>,
+    /// An ERROR token was yielded as [`QueryEvent::Error`]; the token stream's
+    /// end-of-response `Err(Error::Server)` repeats the first one.
+    yielded_error: bool,
 }
 
 impl<'a> Debug for QueryEventStream<'a> {
@@ -523,7 +562,17 @@ impl<'a> Stream for QueryEventStream<'a> {
     type Item = crate::Result<QueryEvent>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().inner.poll_event(cx, true)
+        let this = self.get_mut();
+        match ready!(this.inner.poll_event(cx, true)) {
+            Some(Ok(QueryEvent::Error(error))) => {
+                this.yielded_error = true;
+                Poll::Ready(Some(Ok(QueryEvent::Error(error))))
+            }
+            // The token stream re-reports the first ERROR token at the end of
+            // the response; it was already yielded as `QueryEvent::Error`.
+            Some(Err(crate::Error::Server(_))) if this.yielded_error => Poll::Ready(None),
+            other => Poll::Ready(other),
+        }
     }
 }
 

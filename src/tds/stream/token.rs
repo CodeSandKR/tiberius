@@ -173,6 +173,10 @@ pub enum ReceivedToken {
 pub(crate) struct TokenStream<'a, S: AsyncRead + AsyncWrite + Unpin + Send> {
     conn: &'a mut Connection<S>,
     last_error: Option<Error>,
+    /// Draining after an Attention (DBerio fork): keep reading across message
+    /// boundaries until DONE_ATTN and never end with the cancelled request's
+    /// server error. See [`flush_done_attention`](Self::flush_done_attention).
+    attention_drain: bool,
 }
 
 impl<'a, S> TokenStream<'a, S>
@@ -183,6 +187,7 @@ where
         Self {
             conn,
             last_error: None,
+            attention_drain: false,
         }
     }
 
@@ -217,7 +222,18 @@ where
     /// acknowledging DONE token (with the `DONE_ATTN` status bit set) is
     /// received, per MS-TDS section 2.2.1.6. Returns that DONE token so the
     /// connection is left clean and ready for reuse.
-    pub(crate) async fn flush_done_attention(self) -> crate::Result<TokenDone> {
+    ///
+    /// DBerio fork: the acknowledgement may come in a **separate message**
+    /// after the cancelled response has already ended (the server finished
+    /// the batch — final DONE, end-of-message — before it saw the Attention).
+    /// The drain therefore does not stop at an end-of-message boundary, and the
+    /// cancelled request's server errors are discarded rather than returned.
+    /// It waits for the server as long as it takes (bounded only by
+    /// `command_timeout`); callers that need a hard limit wrap the whole
+    /// `cancel_query` call in their own timeout and drop the connection if it
+    /// fires.
+    pub(crate) async fn flush_done_attention(mut self) -> crate::Result<TokenDone> {
+        self.attention_drain = true;
         let mut stream = self.try_unfold();
 
         loop {
@@ -322,7 +338,7 @@ where
     async fn get_error(&mut self) -> crate::Result<ReceivedToken> {
         let err = TokenError::decode(self.conn).await?;
 
-        if self.last_error.is_none() {
+        if self.last_error.is_none() && !self.attention_drain {
             self.last_error = Some(Error::Server(err.clone()));
         }
 
@@ -467,48 +483,21 @@ where
         let poison = self.conn.command_desync_flag();
 
         let stream = futures_util::stream::try_unfold(self, |mut this| async move {
-            if this.conn.is_eof() {
+            if !this.attention_drain && this.conn.is_eof() {
                 match this.last_error {
                     None => return Ok(None),
                     Some(error) => return Err(error),
                 }
             }
 
-            let ty_byte = this.conn.read_u8().await?;
+            // DBerio fork: keep this token's bytes until it is fully decoded, so
+            // dropping this future mid-token can be rewound to the token start
+            // (`Connection::rewind_partial_token`, used by the Attention path).
+            this.conn.begin_token();
+            let token = this.next_token().await;
+            this.conn.end_token();
 
-            let ty = TokenType::try_from(ty_byte)
-                .map_err(|_| Error::Protocol(format!("invalid token type {:x}", ty_byte).into()))?;
-
-            let token = match ty {
-                TokenType::ReturnStatus => this.get_return_status().await?,
-                TokenType::ColMetaData => this.get_col_metadata().await?,
-                TokenType::AltMetaData => this.get_alt_col_metadata().await?,
-                TokenType::Row => this.get_row().await?,
-                TokenType::AltRow => this.get_alt_row().await?,
-                TokenType::NbcRow => this.get_nbc_row().await?,
-                TokenType::Done => this.get_done_value().await?,
-                TokenType::DoneProc => this.get_done_proc_value().await?,
-                TokenType::DoneInProc => this.get_done_in_proc_value().await?,
-                TokenType::ReturnValue => this.get_return_value().await?,
-                TokenType::Error => this.get_error().await?,
-                TokenType::Order => this.get_order().await?,
-                TokenType::ColInfo => this.get_col_info().await?,
-                TokenType::TabName => this.get_tab_name().await?,
-                TokenType::EnvChange => this.get_env_change().await?,
-                TokenType::Info => this.get_info().await?,
-                TokenType::LoginAck => this.get_login_ack().await?,
-                TokenType::Sspi => this.get_sspi().await?,
-                TokenType::SessionState => this.get_session_state().await?,
-                TokenType::FedAuthInfo => this.get_fed_auth_info().await?,
-                TokenType::FeatureExtAck => this.get_feature_ext_ack().await?,
-                // NOTE: every `TokenType` variant is handled above. This match
-                // is intentionally exhaustive (no wildcard arm) so that adding a
-                // new `TokenType` fails to compile until a handler is wired up,
-                // rather than silently falling through. Unknown token *bytes*
-                // are already rejected by the `TokenType::try_from` above.
-            };
-
-            Ok(Some((token, this)))
+            Ok(Some((token?, this)))
         });
 
         Box::pin(RoundTripTimeout::new(
@@ -516,6 +505,45 @@ where
             Some(poison),
             Box::pin(stream),
         ))
+    }
+
+    /// Decodes one whole token, type byte included.
+    async fn next_token(&mut self) -> crate::Result<ReceivedToken> {
+        let ty_byte = self.conn.read_u8().await?;
+
+        let ty = TokenType::try_from(ty_byte)
+            .map_err(|_| Error::Protocol(format!("invalid token type {:x}", ty_byte).into()))?;
+
+        let token = match ty {
+            TokenType::ReturnStatus => self.get_return_status().await?,
+            TokenType::ColMetaData => self.get_col_metadata().await?,
+            TokenType::AltMetaData => self.get_alt_col_metadata().await?,
+            TokenType::Row => self.get_row().await?,
+            TokenType::AltRow => self.get_alt_row().await?,
+            TokenType::NbcRow => self.get_nbc_row().await?,
+            TokenType::Done => self.get_done_value().await?,
+            TokenType::DoneProc => self.get_done_proc_value().await?,
+            TokenType::DoneInProc => self.get_done_in_proc_value().await?,
+            TokenType::ReturnValue => self.get_return_value().await?,
+            TokenType::Error => self.get_error().await?,
+            TokenType::Order => self.get_order().await?,
+            TokenType::ColInfo => self.get_col_info().await?,
+            TokenType::TabName => self.get_tab_name().await?,
+            TokenType::EnvChange => self.get_env_change().await?,
+            TokenType::Info => self.get_info().await?,
+            TokenType::LoginAck => self.get_login_ack().await?,
+            TokenType::Sspi => self.get_sspi().await?,
+            TokenType::SessionState => self.get_session_state().await?,
+            TokenType::FedAuthInfo => self.get_fed_auth_info().await?,
+            TokenType::FeatureExtAck => self.get_feature_ext_ack().await?,
+            // NOTE: every `TokenType` variant is handled above. This match
+            // is intentionally exhaustive (no wildcard arm) so that adding a
+            // new `TokenType` fails to compile until a handler is wired up,
+            // rather than silently falling through. Unknown token *bytes*
+            // are already rejected by the `TokenType::try_from` above.
+        };
+
+        Ok(token)
     }
 }
 

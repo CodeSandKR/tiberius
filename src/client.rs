@@ -3,6 +3,8 @@ mod config;
 mod connection;
 
 mod tls;
+#[cfg(test)]
+mod dberio_tests;
 #[cfg(any(
     feature = "rustls-core",
     feature = "native-tls",
@@ -70,10 +72,12 @@ use std::{borrow::Cow, fmt::Debug};
 /// consumed (for example under a `tokio::time::timeout` or a `select!` branch
 /// that loses the race), the connection may be left mid-message and out of sync
 /// with the server. A cancelled *write* is detected and any further use of that
-/// connection fails cleanly; a result stream dropped mid-response cannot be
-/// recovered. In both cases the safe course is to drop the `Client` and open a
-/// new connection (a connection pool should discard the connection on error)
-/// rather than reuse it.
+/// connection fails cleanly; the safe course then is to drop the `Client` and
+/// open a new connection (a connection pool should discard the connection on
+/// error) rather than reuse it. A result stream dropped mid-response (even in
+/// the middle of a token) is recovered by [`Client::cancel_query`], which
+/// resumes at the abandoned token's first byte and drains up to the Attention
+/// acknowledgement (DBerio fork).
 ///
 /// [`Config`]: struct.Config.html
 #[derive(Debug)]
@@ -734,6 +738,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
     /// mutably, it can only be issued once the borrowing result stream has
     /// been dropped — typically from a separate task holding the client, or
     /// after a cancelled/timed-out future has released its borrow.
+    ///
+    /// DBerio fork: the stream may be dropped in the middle of a token; the
+    /// drain resumes at that token's first byte, continues across message
+    /// boundaries (the acknowledgement may follow a response that already
+    /// ended) and discards the cancelled request's errors. It waits for the
+    /// acknowledgement as long as the server takes (only `command_timeout`
+    /// bounds it); wrap the call in your own timeout and drop the connection
+    /// if it fires.
     ///
     /// [`query`]: #method.query
     /// [`execute`]: #method.execute

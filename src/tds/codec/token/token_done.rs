@@ -4,6 +4,8 @@ use bytes::BufMut;
 use enumflags2::{bitflags, BitFlags};
 use std::fmt;
 
+/// A DONE / DONEINPROC / DONEPROC token: the end of a statement, with its
+/// status bits and (when reported) row count. See [`TokenDone::row_count`].
 #[derive(Debug, Default)]
 pub struct TokenDone {
     status: BitFlags<DoneStatus>,

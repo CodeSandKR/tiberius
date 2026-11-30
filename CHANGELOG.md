@@ -5,6 +5,8 @@
 - rustls backend split into `rustls-core` (no built-in crypto provider), `rustls` (aws-lc-rs fallback, upstream behaviour) and `rustls-ring` (ring fallback, no aws-lc-sys C build). `tokio-rustls` is now pulled without default features.
 - `QueryStream::with_messages()` → `QueryEventStream` yielding `QueryEvent::{Item, Message}`; `TokenInfo` is public with accessors. Plain `QueryStream` behaviour is unchanged.
 - `Client::simple_query_events()` streams from the first token (no pre-metadata skipping, so messages before the first result set are kept) and yields `QueryEvent::Done(DoneKind, TokenDone)`; `TokenDone::{row_count, has_more, is_error, acknowledges_attention}` are public.
+- Cancel after dropping a result stream mid-token: the connection keeps the bytes of the token being decoded until it completes, so `Client::cancel_query` resumes at the first byte of an abandoned token instead of reading row data as token headers. The Attention drain also continues across message boundaries (the acknowledgement may follow a response that already ended) and discards the cancelled request's server errors. The connection stays reusable after the acknowledgement.
+- `QueryEvent::Error(TokenError)`: `QueryEventStream` yields every ERROR token of a batch in wire order and then ends normally (no trailing duplicate `Err(Error::Server)`). Plain `QueryStream`, `into_results` and `simple_query` still report only the first error, as before.
 
 ## Version 0.13.0
 
