@@ -49,6 +49,10 @@ use tracing::{event, Level};
 use winauth::{windows::NtlmSspiBuilder, NextBytes};
 use zeroize::{Zeroize, Zeroizing};
 
+/// Read-buffer capacity above which a mostly empty buffer is reallocated after a
+/// token completes (DBerio fork, see `Connection::release_oversized_buffer`).
+const RELEASE_BUFFER_ABOVE: usize = 1024 * 1024;
+
 /// A `Connection` is an abstraction between the [`Client`] and the server. It
 /// can be used as a `Stream` to fetch [`Packet`]s from and to `send` packets
 /// splitting them to the negotiated limit automatically.
@@ -471,9 +475,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
 
         // DBerio fork: a result stream dropped mid-token (the usual way to get
         // `&mut Client` back for this call) leaves the decoder inside a token.
-        // Restart at that token's first byte so the drain below walks whole
-        // tokens; without this it would read row bytes as token headers and
-        // could "find" a DONE_ATTN inside data, or never find it.
+        // The drain below restarts at that token's first byte — the actual
+        // mechanism is `begin_token` resetting the bookmark to 0 for the next
+        // token read; this call only makes the intent explicit here (it is a
+        // no-op for correctness). Without the bookmark the drain would read
+        // row bytes as token headers and could "find" a DONE_ATTN inside data.
         self.rewind_partial_token();
 
         TokenStream::new(self).flush_done_attention().await
@@ -485,6 +491,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// Called between tokens `token_read` is `None`. If it is still `Some`, the
     /// previous token's decode was abandoned part-way; starting again at
     /// offset 0 resumes at that token's first byte instead of in its middle.
+    ///
+    /// **This reset is the rewind mechanism** — every token read after a
+    /// dropped decode goes through here. It must stay an unconditional reset:
+    /// keeping an existing `Some(n)` would resume *after* bytes the abandoned
+    /// decode already consumed, i.e. in the middle of the token.
     pub(crate) fn begin_token(&mut self) {
         self.token_read = Some(0);
     }
@@ -494,7 +505,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     pub(crate) fn end_token(&mut self) {
         if let Some(read) = self.token_read.take() {
             let _ = self.buf.split_to(read);
+            self.release_oversized_buffer();
         }
+    }
+
+    /// A huge token (a multi-megabyte `varbinary(max)` row) grows `buf` to the
+    /// token's size, because its bytes are kept until it is decoded. `split_to`
+    /// keeps that allocation alive for the rest of the connection's life, so
+    /// once the token is gone and little is left, copy the rest into a fresh,
+    /// right-sized buffer and let the big allocation go.
+    fn release_oversized_buffer(&mut self) {
+        if self.buf.capacity() > RELEASE_BUFFER_ABOVE
+            && self.buf.len() <= RELEASE_BUFFER_ABOVE / 4
+        {
+            self.buf = BytesMut::from(&self.buf[..]);
+        }
+    }
+
+    /// Capacity of the read buffer (tests only — see `release_oversized_buffer`).
+    #[cfg(test)]
+    pub(crate) fn buffer_capacity(&self) -> usize {
+        self.buf.capacity()
     }
 
     /// Moves the read position back to the first byte of a token whose decode
@@ -525,6 +556,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         // (the lost bytes belonged to a packet we are discarding anyway).
         self.buf.truncate(0);
         self.token_read = None;
+        self.release_oversized_buffer();
 
         if self.flushed {
             return Ok(());
@@ -557,9 +589,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     }
 
     /// True if the underlying stream has no more data and is consumed
-    /// completely.
+    /// completely. Only meaningful between tokens (no token bookmark set).
     pub fn is_eof(&self) -> bool {
-        self.flushed && self.buf.len() <= self.token_read.unwrap_or(0)
+        self.flushed && self.buf.is_empty()
     }
 
     /// A message sent by the client to set up context for login. The server

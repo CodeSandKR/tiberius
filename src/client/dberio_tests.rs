@@ -364,8 +364,12 @@ async fn a_plain_done_before_the_acknowledgement_does_not_end_the_drain() {
     expect_42(&mut client).await;
 }
 
+/// Regression guard only: this passes with or without the fork's drain change,
+/// because writing the Attention already clears `flushed`. The case the change
+/// fixes — the cancelled response's end-of-message read *during* the drain —
+/// is `a_plain_done_before_the_acknowledgement_does_not_end_the_drain`.
 #[tokio::test]
-async fn cancel_after_the_response_ended_waits_for_the_separate_acknowledgement() {
+async fn cancel_after_the_whole_response_was_read_still_gets_the_acknowledgement() {
     let (mut client, server) = client();
     server.serve(&select_42());
     server.answer_attention_with(&packet(&done(DONE_ATTN, 0), true));
@@ -462,6 +466,138 @@ async fn the_plain_stream_still_ends_with_only_the_first_error() {
         Err(error) => error,
     };
     assert_eq!(error.code(), Some(8134));
+}
+
+/// A `query`/`simple_query` stream skipped the tokens before the first result
+/// set — including an early ERROR — before `with_messages()`. That error must
+/// still surface (as the trailing `Err`) even though a later error was yielded
+/// as an event.
+#[tokio::test]
+async fn an_error_skipped_before_with_messages_still_surfaces() {
+    let (mut client, server) = client();
+    server.serve(&packet(
+        &concat(&[
+            &error(8134, "Divide by zero error encountered."),
+            &done(DONE_MORE | DONE_ERROR, 0),
+            &int_metadata("n"),
+            &int_row(42),
+            &done(DONE_MORE | DONE_COUNT, 1),
+            &error(208, "Invalid object name 'missing'."),
+            &done(DONE_ERROR, 0),
+        ]),
+        true,
+    ));
+
+    let mut stream = client.simple_query("…").await.unwrap().with_messages();
+    let mut event_errors = Vec::new();
+    let mut trailing = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(QueryEvent::Error(error)) => event_errors.push(error.code()),
+            Ok(_) => {}
+            Err(error) => trailing = error.code(),
+        }
+    }
+    assert_eq!(event_errors, vec![208]);
+    assert_eq!(trailing, Some(8134), "the skipped first error is not lost");
+}
+
+// ---------------------------------------------------------------------------
+// Large values (PLP) spanning many packets
+// ---------------------------------------------------------------------------
+
+/// COLMETADATA with one `varbinary(max)` column (PLP).
+fn varbinary_max_metadata(name: &str) -> Vec<u8> {
+    let mut v = vec![0x81, 1, 0];
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.push(0xA5);
+    v.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    b_varchar(&mut v, name);
+    v
+}
+
+/// A ROW with a PLP value sent as `chunk`-sized chunks.
+fn plp_row(value: &[u8], chunk: usize) -> Vec<u8> {
+    let mut v = vec![0xD1];
+    v.extend_from_slice(&(value.len() as u64).to_le_bytes());
+    for part in value.chunks(chunk) {
+        v.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        v.extend_from_slice(part);
+    }
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v
+}
+
+/// Splits a message payload into packets of at most `size` payload bytes.
+fn packets(payload: &[u8], size: usize, last: bool) -> Vec<u8> {
+    let parts: Vec<&[u8]> = payload.chunks(size).collect();
+    let n = parts.len();
+    parts
+        .iter()
+        .enumerate()
+        .flat_map(|(i, part)| packet(part, last && i + 1 == n))
+        .collect()
+}
+
+const BIG: usize = 4 * 1024 * 1024;
+
+#[tokio::test]
+async fn cancel_in_the_middle_of_a_value_spanning_many_packets() {
+    let (mut client, server) = client();
+    let value: Vec<u8> = (0..BIG).map(|i| (i % 251) as u8).collect();
+    let row = plp_row(&value, 8000);
+    let message = concat(&[&varbinary_max_metadata("blob"), &row, &done(DONE_ATTN, 0)]);
+    let all = packets(&message, 4088, true);
+    // About a third of the packets now: the row is cut many chunks in.
+    let packet_len = 4088 + 8;
+    let cut = (all.len() / packet_len / 3) * packet_len;
+    server.serve(&all[..cut]);
+    server.answer_attention_with(&all[cut..]);
+
+    let mut stream = client.simple_query_events("SELECT blob FROM t").await.unwrap();
+    assert!(matches!(
+        poll_now(&mut stream),
+        Some(Some(Ok(QueryEvent::Item(QueryItem::Metadata(_)))))
+    ));
+    assert!(poll_now(&mut stream).is_none(), "the value is still arriving");
+    drop(stream);
+    assert!(client.connection.is_mid_token());
+
+    let ack = client.connection.cancel_request().await.unwrap();
+    assert!(ack.row_count().is_none());
+    assert!(
+        client.connection.buffer_capacity() < 1024 * 1024,
+        "the multi-megabyte buffer is released once the token is gone"
+    );
+
+    server.serve(&select_42());
+    expect_42(&mut client).await;
+}
+
+#[tokio::test]
+async fn reading_a_huge_value_does_not_keep_its_buffer() {
+    let (mut client, server) = client();
+    let value: Vec<u8> = (0..BIG).map(|i| (i % 253) as u8).collect();
+    let message = concat(&[
+        &varbinary_max_metadata("blob"),
+        &plp_row(&value, 8000),
+        &done(DONE_COUNT, 1),
+    ]);
+    server.serve(&packets(&message, 4088, true));
+
+    let stream = client.simple_query_events("SELECT blob FROM t").await.unwrap();
+    let events: Vec<QueryEvent> = stream.try_collect().await.unwrap();
+    let got = events.iter().find_map(|event| match event {
+        QueryEvent::Item(QueryItem::Row(row)) => row.get::<&[u8], _>(0).map(<[u8]>::len),
+        _ => None,
+    });
+    assert_eq!(got, Some(BIG));
+    assert!(
+        client.connection.buffer_capacity() < 1024 * 1024,
+        "capacity {} kept after the value was decoded",
+        client.connection.buffer_capacity()
+    );
 }
 
 // ---------------------------------------------------------------------------

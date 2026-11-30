@@ -12,8 +12,8 @@
 > 2. **서버 정보 메시지(INFO 토큰) 전달** — 상류는 `PRINT`·`RAISERROR`(심각도 ≤ 10)·`SET STATISTICS IO/TIME` 출력을 디코드한 뒤 버립니다. `QueryStream::with_messages()` 가 이것을 `QueryEvent::Message(TokenInfo)` 로 행·메타데이터와 같은 순서로 내줍니다. 기존 `QueryStream`·`into_results` 등은 그대로(메시지 건너뜀)이라 다른 사용처는 바뀌지 않습니다. `TokenInfo` 에 `number()`·`class()`·`message()`·`procedure()`·`line()` 등 읽기 함수를 붙였습니다.
 >    - `Client::simple_query_events()` — 첫 결과셋 **앞** 의 메시지(`PRINT 'a'; SELECT 1`)와 결과셋 없는 배치의 메시지까지 놓치지 않도록, 아무것도 미리 읽지 않고 첫 토큰부터 내줍니다. 문장마다 `QueryEvent::Done(DoneKind, TokenDone)` 도 내주며 `TokenDone::row_count()` 로 영향 행 수를 읽습니다.
 >
-> 3. **행 스트림 도중 취소 뒤에도 연결 재사용** — 행 스트림을 토큰 한가운데서 버린 뒤 `Client::cancel_query()` 를 불러도, 연결이 디코드 중인 토큰의 바이트를 끝날 때까지 쥐고 있다가 그 토큰의 첫 바이트부터 다시 읽어 `DONE(ATTN)` 까지 비웁니다. 응답이 이미 끝난 뒤 따로 오는 확인(다음 메시지)도 기다리고, 취소된 요청의 서버 오류는 버립니다. 상류는 버린 자리부터 읽어 행 바이트를 토큰 머리로 오독할 수 있었습니다. 확인이 오지 않으면 계속 기다리므로 시간 상한은 호출하는 쪽이 둡니다.
-> 4. **한 배치의 모든 서버 오류 전달** — `QueryEventStream` 이 ERROR 토큰마다 `QueryEvent::Error(TokenError)` 를 행·메시지와 같은 순서로 내주고, 그 뒤 스트림은 정상으로 끝납니다(첫 오류를 `Err` 로 한 번 더 내지 않음). 상류는 첫 오류만 스트림 끝에 `Err` 로 주고 나머지를 버립니다. 기존 `QueryStream`·`into_results`·`simple_query` 는 그대로입니다.
+> 3. **행 스트림 도중 취소 뒤에도 연결 재사용** — 행 스트림을 토큰 한가운데서 버린 뒤 `Client::cancel_query()` 를 불러도, 연결이 디코드 중인 토큰의 바이트를 끝날 때까지 쥐고 있다가 그 토큰의 첫 바이트부터 다시 읽어 `DONE(ATTN)` 까지 비웁니다. 응답이 이미 끝난 뒤 따로 오는 확인(다음 메시지)도 기다리고, 취소된 요청의 서버 오류는 버립니다. 상류는 버린 자리부터 읽어 행 바이트를 토큰 머리로 오독할 수 있었습니다. 확인이 오지 않으면 계속 기다리므로 시간 상한은 호출하는 쪽이 둡니다. 토큰 하나를 디코드하는 동안 그 원본 바이트를 쥐므로 큰 값(varbinary(max) 등) 한 칸은 디코드 동안 메모리를 약 두 배 쓰고, 토큰이 끝나면 커진 버퍼를 놓습니다.
+> 4. **한 배치의 모든 서버 오류 전달** — `QueryEventStream` 이 ERROR 토큰마다 `QueryEvent::Error(TokenError)` 를 행·메시지와 같은 순서로 내주고, 그 뒤 스트림은 정상으로 끝납니다(이미 낸 첫 오류를 `Err` 로 한 번 더 내지 않음 — `query`·`simple_query` 가 첫 결과셋 앞에서 건너뛴 오류는 끝의 `Err` 로 그대로 옵니다). 상류는 첫 오류만 스트림 끝에 `Err` 로 주고 나머지를 버립니다. 기존 `QueryStream`·`into_results`·`simple_query` 는 그대로입니다.
 >
 > ---
 >

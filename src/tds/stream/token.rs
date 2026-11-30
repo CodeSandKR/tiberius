@@ -174,8 +174,9 @@ pub(crate) struct TokenStream<'a, S: AsyncRead + AsyncWrite + Unpin + Send> {
     conn: &'a mut Connection<S>,
     last_error: Option<Error>,
     /// Draining after an Attention (DBerio fork): keep reading across message
-    /// boundaries until DONE_ATTN and never end with the cancelled request's
-    /// server error. See [`flush_done_attention`](Self::flush_done_attention).
+    /// boundaries until DONE_ATTN. Skipping the end-of-message check also
+    /// means the cancelled request's recorded `last_error` is never returned.
+    /// See [`flush_done_attention`](Self::flush_done_attention).
     attention_drain: bool,
 }
 
@@ -338,7 +339,7 @@ where
     async fn get_error(&mut self) -> crate::Result<ReceivedToken> {
         let err = TokenError::decode(self.conn).await?;
 
-        if self.last_error.is_none() && !self.attention_drain {
+        if self.last_error.is_none() {
             self.last_error = Some(Error::Server(err.clone()));
         }
 

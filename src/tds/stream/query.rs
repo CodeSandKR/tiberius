@@ -257,7 +257,7 @@ impl<'a> QueryStream<'a> {
     pub fn with_messages(self) -> QueryEventStream<'a> {
         QueryEventStream {
             inner: self,
-            yielded_error: false,
+            first_yielded: None,
         }
     }
 
@@ -531,8 +531,18 @@ pub enum DoneKind {
 /// Every ERROR token is yielded as [`QueryEvent::Error`] at its place in the
 /// stream, and the stream then **ends normally** (`None`) — the trailing
 /// `Err(Error::Server(first error))` that `QueryStream` ends with is not
-/// repeated, because that error has already been yielded as an event.
-/// Transport, protocol and timeout failures still end the stream with `Err`.
+/// repeated when it is the error already yielded first. Transport, protocol
+/// and timeout failures still end the stream with `Err`.
+///
+/// A stream made from [`Client::query`] / [`Client::simple_query`] has already
+/// skipped every token before the first result set, errors included. Such an
+/// early error is never an event; it still arrives as the trailing
+/// `Err(Error::Server)`, so it is not lost. [`Client::simple_query_events`]
+/// skips nothing and yields every error as an event.
+///
+/// [`Client::query`]: crate::Client::query
+/// [`Client::simple_query`]: crate::Client::simple_query
+/// [`Client::simple_query_events`]: crate::Client::simple_query_events
 ///
 /// # Cancelling
 ///
@@ -545,9 +555,12 @@ pub enum DoneKind {
 /// [`Client::cancel_query`]: crate::Client::cancel_query
 pub struct QueryEventStream<'a> {
     inner: QueryStream<'a>,
-    /// An ERROR token was yielded as [`QueryEvent::Error`]; the token stream's
-    /// end-of-response `Err(Error::Server)` repeats the first one.
-    yielded_error: bool,
+    /// The first ERROR token yielded as [`QueryEvent::Error`]. The token
+    /// stream's end-of-response `Err(Error::Server)` repeats the first error
+    /// it *decoded* — the same one unless the stream was created after tokens
+    /// were skipped (`query`/`simple_query`), in which case it differs and
+    /// must still be reported.
+    first_yielded: Option<TokenError>,
 }
 
 impl<'a> Debug for QueryEventStream<'a> {
@@ -565,12 +578,18 @@ impl<'a> Stream for QueryEventStream<'a> {
         let this = self.get_mut();
         match ready!(this.inner.poll_event(cx, true)) {
             Some(Ok(QueryEvent::Error(error))) => {
-                this.yielded_error = true;
+                if this.first_yielded.is_none() {
+                    this.first_yielded = Some(error.clone());
+                }
                 Poll::Ready(Some(Ok(QueryEvent::Error(error))))
             }
             // The token stream re-reports the first ERROR token at the end of
-            // the response; it was already yielded as `QueryEvent::Error`.
-            Some(Err(crate::Error::Server(_))) if this.yielded_error => Poll::Ready(None),
+            // the response; drop it only if it is the one already yielded.
+            Some(Err(crate::Error::Server(error)))
+                if this.first_yielded.as_ref() == Some(&error) =>
+            {
+                Poll::Ready(None)
+            }
             other => Poll::Ready(other),
         }
     }
