@@ -625,3 +625,198 @@ async fn a_rewound_token_is_read_again_from_its_first_byte() {
 
     assert_eq!(conn.read_u8().await.unwrap(), 4, "the committed bytes are gone");
 }
+
+// ---------------------------------------------------------------------------
+// Transaction and database state from ENVCHANGE (no round trip)
+// ---------------------------------------------------------------------------
+
+const DESC: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+fn envchange(ty: u8, value: &[u8]) -> Vec<u8> {
+    let mut v = vec![0xE3];
+    v.extend_from_slice(&((1 + value.len()) as u16).to_le_bytes());
+    v.push(ty);
+    v.extend_from_slice(value);
+    v
+}
+
+/// `BeginTransaction` (8): new value = the 8-byte descriptor, old value empty.
+fn begin_tran() -> Vec<u8> {
+    let mut value = vec![8];
+    value.extend_from_slice(&DESC);
+    value.push(0);
+    envchange(8, &value)
+}
+
+/// `CommitTransaction` (9) / `RollbackTransaction` (10) / `TransactionEnded`
+/// (17): new value empty, old value = the descriptor.
+fn end_tran(ty: u8) -> Vec<u8> {
+    let mut value = vec![0, 8];
+    value.extend_from_slice(&DESC);
+    envchange(ty, &value)
+}
+
+fn database_change(new: &str, old: &str) -> Vec<u8> {
+    let mut value = Vec::new();
+    b_varchar(&mut value, new);
+    b_varchar(&mut value, old);
+    envchange(1, &value)
+}
+
+async fn run_to_end(client: &mut Client<FakeServer>, sql: &str) -> Vec<QueryEvent> {
+    let stream = client.simple_query_events(sql).await.unwrap();
+    stream.try_collect().await.unwrap()
+}
+
+#[tokio::test]
+async fn begin_and_commit_are_tracked_without_a_round_trip() {
+    let (mut client, server) = client();
+    assert!(!client.in_transaction());
+
+    server.serve(&packet(&concat(&[&begin_tran(), &done(0, 0)]), true));
+    run_to_end(&mut client, "BEGIN TRANSACTION").await;
+    assert!(client.in_transaction());
+
+    // A nested BEGIN/COMMIT pair (@@TRANCOUNT 1 -> 2 -> 1) sends no ENVCHANGE.
+    server.serve(&packet(&concat(&[&done(DONE_MORE, 0), &done(0, 0)]), true));
+    run_to_end(&mut client, "BEGIN TRAN; COMMIT").await;
+    assert!(client.in_transaction(), "still inside the outer transaction");
+
+    server.serve(&packet(&concat(&[&end_tran(9), &done(0, 0)]), true));
+    run_to_end(&mut client, "COMMIT").await;
+    assert!(!client.in_transaction());
+}
+
+/// `SET IMPLICIT_TRANSACTIONS ON` — the server opens the transaction itself
+/// when the first statement runs and announces it the same way.
+#[tokio::test]
+async fn an_implicit_transaction_is_tracked_like_an_explicit_one() {
+    let (mut client, server) = client();
+    server.serve(&packet(
+        &concat(&[
+            &begin_tran(),
+            &int_metadata("n"),
+            &int_row(1),
+            &done(DONE_COUNT, 1),
+        ]),
+        true,
+    ));
+    run_to_end(&mut client, "SELECT n FROM t").await;
+    assert!(client.in_transaction());
+}
+
+/// `XACT_ABORT ON` (or a batch-aborting error such as a deadlock): the server
+/// rolls the transaction back inside the failing batch.
+#[tokio::test]
+async fn a_rollback_the_server_does_inside_a_failing_batch_is_seen() {
+    let (mut client, server) = client();
+    server.serve(&packet(&concat(&[&begin_tran(), &done(0, 0)]), true));
+    run_to_end(&mut client, "BEGIN TRANSACTION").await;
+    assert!(client.in_transaction());
+
+    server.serve(&packet(
+        &concat(&[
+            &done(DONE_MORE | DONE_COUNT, 1),
+            &error(8134, "Divide by zero error encountered."),
+            &end_tran(10),
+            &done(DONE_ERROR, 0),
+        ]),
+        true,
+    ));
+    let events = run_to_end(&mut client, "UPDATE t SET a = 1; SELECT 1/0").await;
+    assert!(events.iter().any(|e| matches!(e, QueryEvent::Error(_))));
+    assert!(!client.in_transaction(), "the server rolled back");
+}
+
+/// A statement-level error with `XACT_ABORT OFF` leaves the transaction open:
+/// no ENVCHANGE, the state stays.
+#[tokio::test]
+async fn a_statement_error_without_a_rollback_keeps_the_transaction() {
+    let (mut client, server) = client();
+    server.serve(&packet(&concat(&[&begin_tran(), &done(0, 0)]), true));
+    run_to_end(&mut client, "BEGIN TRANSACTION").await;
+
+    server.serve(&packet(
+        &concat(&[
+            &error(208, "Invalid object name 'missing'."),
+            &done(DONE_ERROR, 0),
+        ]),
+        true,
+    ));
+    run_to_end(&mut client, "SELECT * FROM missing").await;
+    assert!(client.in_transaction());
+}
+
+/// The ENVCHANGE can sit in the part of the response that only the Attention
+/// drain reads (the stream was dropped before it): the drain still applies it.
+#[tokio::test]
+async fn a_rollback_read_by_the_attention_drain_is_seen() {
+    let (mut client, server) = client();
+    server.serve(&packet(&concat(&[&begin_tran(), &done(0, 0)]), true));
+    run_to_end(&mut client, "BEGIN TRANSACTION").await;
+
+    server.serve(&packet(&concat(&[&int_metadata("n"), &int_row(1)]), false));
+    // XACT_ABORT ON: the Attention aborts the transaction.
+    server.answer_attention_with(&packet(
+        &concat(&[&int_row(2), &end_tran(10), &done(DONE_ATTN, 0)]),
+        true,
+    ));
+    let mut stream = client.simple_query_events("SELECT n FROM t").await.unwrap();
+    assert!(poll_now(&mut stream).is_some()); // metadata
+    assert!(poll_now(&mut stream).is_some()); // row 1
+    drop(stream);
+    assert!(client.in_transaction(), "not read yet");
+
+    client.cancel_query().await.unwrap();
+    assert!(!client.in_transaction(), "the drain applied the rollback");
+
+    server.serve(&select_42());
+    expect_42(&mut client).await;
+}
+
+#[tokio::test]
+async fn an_attention_without_a_rollback_keeps_the_transaction() {
+    let (mut client, server) = client();
+    server.serve(&packet(&concat(&[&begin_tran(), &done(0, 0)]), true));
+    run_to_end(&mut client, "BEGIN TRANSACTION").await;
+
+    server.serve(&packet(&concat(&[&int_metadata("n"), &int_row(1)]), false));
+    server.answer_attention_with(&packet(&done(DONE_ATTN, 0), true));
+    let mut stream = client.simple_query_events("SELECT n FROM t").await.unwrap();
+    assert!(poll_now(&mut stream).is_some());
+    drop(stream);
+    client.cancel_query().await.unwrap();
+    assert!(client.in_transaction(), "XACT_ABORT OFF: the transaction stays");
+}
+
+#[tokio::test]
+async fn transaction_ended_clears_the_transaction() {
+    let (mut client, server) = client();
+    server.serve(&packet(&concat(&[&begin_tran(), &done(0, 0)]), true));
+    run_to_end(&mut client, "BEGIN TRANSACTION").await;
+
+    server.serve(&packet(&concat(&[&end_tran(17), &done(0, 0)]), true));
+    run_to_end(&mut client, "COMMIT").await;
+    assert!(!client.in_transaction());
+}
+
+#[tokio::test]
+async fn the_current_database_follows_use() {
+    let (mut client, server) = client();
+    assert_eq!(client.database(), None);
+
+    server.serve(&packet(
+        &concat(&[&database_change("Sales", "master"), &done(0, 0)]),
+        true,
+    ));
+    run_to_end(&mut client, "USE [Sales]").await;
+    assert_eq!(client.database(), Some("Sales"));
+
+    // A failing USE sends no ENVCHANGE — the database stays.
+    server.serve(&packet(
+        &concat(&[&error(911, "Database 'nope' does not exist."), &done(DONE_ERROR, 0)]),
+        true,
+    ));
+    run_to_end(&mut client, "USE [nope]").await;
+    assert_eq!(client.database(), Some("Sales"));
+}

@@ -10,6 +10,9 @@ pub(crate) struct Context {
     packet_size: u32,
     packet_id: u8,
     transaction_desc: [u8; 8],
+    /// The session's current database as last announced by a `Database`
+    /// ENVCHANGE (login, `USE`). `None` until the server has said one.
+    database: Option<String>,
     last_meta: Option<Arc<TokenColMetaData<'static>>>,
     /// Metadata for COMPUTE (BY) result sets (`ALTMETADATA`), keyed by the
     /// COMPUTE clause id that the matching `ALTROW` rows refer back to.
@@ -45,6 +48,7 @@ impl Context {
             packet_size: 4096,
             packet_id: 0,
             transaction_desc: [0; 8],
+            database: None,
             last_meta: None,
             alt_metas: HashMap::new(),
             spn: None,
@@ -122,6 +126,22 @@ impl Context {
         self.transaction_desc = desc;
     }
 
+    /// Whether the server has announced an open transaction (a non-zero
+    /// descriptor from a `BeginTransaction` ENVCHANGE that no commit,
+    /// rollback, defect or transaction-ended ENVCHANGE has cleared yet).
+    pub fn in_transaction(&self) -> bool {
+        self.transaction_desc != [0; 8]
+    }
+
+    /// The current database from the last `Database` ENVCHANGE.
+    pub fn database(&self) -> Option<&str> {
+        self.database.as_deref()
+    }
+
+    pub fn set_database(&mut self, database: String) {
+        self.database = Some(database);
+    }
+
     /// Records the protocol version negotiated with the server (from the
     /// LOGINACK token). This drives version-dependent decode paths such as the
     /// pre-2005 4-byte DONE rowcount and the 2-byte ERROR/INFO LineNumber.
@@ -155,6 +175,8 @@ mod tests {
         let ctx = Context::new();
         assert_eq!(ctx.packet_size(), 4096);
         assert_eq!(ctx.transaction_descriptor(), [0; 8]);
+        assert!(!ctx.in_transaction());
+        assert_eq!(ctx.database(), None);
         assert!(ctx.last_meta().is_none());
         assert!(ctx.alt_meta(0).is_none());
     }
@@ -211,6 +233,9 @@ mod tests {
         let desc = [1, 2, 3, 4, 5, 6, 7, 8];
         ctx.set_transaction_descriptor(desc);
         assert_eq!(ctx.transaction_descriptor(), desc);
+        assert!(ctx.in_transaction());
+        ctx.set_transaction_descriptor([0; 8]);
+        assert!(!ctx.in_transaction());
     }
 
     #[test]

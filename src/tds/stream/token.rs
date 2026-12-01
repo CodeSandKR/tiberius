@@ -2,7 +2,8 @@ use crate::tds::codec::TokenSspi;
 use crate::{
     client::Connection,
     tds::codec::{
-        TokenAltMetaData, TokenAltRow, TokenColInfo, TokenColMetaData, TokenDone, TokenEnvChange,
+        EnvChangeTy, TokenAltMetaData, TokenAltRow, TokenColInfo, TokenColMetaData, TokenDone,
+        TokenEnvChange,
         TokenError, TokenFeatureExtAck, TokenFedAuthInfo, TokenInfo, TokenLoginAck, TokenOrder,
         TokenReturnValue, TokenRow, TokenSessionState, TokenTabName,
     },
@@ -403,10 +404,17 @@ where
             TokenEnvChange::BeginTransaction(desc) => {
                 self.conn.context_mut().set_transaction_descriptor(desc);
             }
+            // DBerio fork: `TransactionEnded` (17) also closes the transaction —
+            // the descriptor must not outlive it, or `Client::in_transaction`
+            // would keep reporting an open transaction.
             TokenEnvChange::CommitTransaction
             | TokenEnvChange::RollbackTransaction
-            | TokenEnvChange::DefectTransaction => {
+            | TokenEnvChange::DefectTransaction
+            | TokenEnvChange::Ignored(EnvChangeTy::TransactionEnded) => {
                 self.conn.context_mut().set_transaction_descriptor([0; 8]);
+            }
+            TokenEnvChange::Database { ref new, .. } => {
+                self.conn.context_mut().set_database(new.clone());
             }
             _ => (),
         }

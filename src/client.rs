@@ -755,6 +755,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         Ok(())
     }
 
+    /// Whether the session has an open transaction, as the server last
+    /// announced it — no round trip.
+    ///
+    /// DBerio fork. The server sends a `BeginTransaction` ENVCHANGE when the
+    /// outermost transaction starts (`BEGIN TRAN`, an implicit transaction
+    /// under `SET IMPLICIT_TRANSACTIONS ON`, or [`begin_transaction`]) and a
+    /// commit/rollback ENVCHANGE when it ends — including a rollback the server
+    /// does on its own (`XACT_ABORT ON`, a batch-aborting error, a deadlock
+    /// victim). Nested `BEGIN TRAN`/`COMMIT` inside it send nothing, so this is
+    /// `@@TRANCOUNT > 0`, not the count.
+    ///
+    /// The value reflects every token decoded so far, including the tokens an
+    /// Attention drain ([`cancel_query`]) skipped over. Tokens a dropped stream
+    /// never read are not counted until something reads them — read it after a
+    /// response was consumed to its end or drained.
+    ///
+    /// [`begin_transaction`]: #method.begin_transaction
+    /// [`cancel_query`]: #method.cancel_query
+    pub fn in_transaction(&self) -> bool {
+        self.connection.context().in_transaction()
+    }
+
+    /// The session's current database as the server last announced it (a
+    /// `Database` ENVCHANGE at login or after `USE`) — no round trip.
+    ///
+    /// DBerio fork. `None` until the server has named one.
+    pub fn database(&self) -> Option<&str> {
+        self.connection.context().database()
+    }
+
     /// Closes this database connection explicitly.
     pub async fn close(self) -> crate::Result<()> {
         self.connection.close().await
