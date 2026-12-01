@@ -96,6 +96,11 @@ pub struct QueryStream<'a> {
     token_stream: Peekable<BoxStream<'a, crate::Result<ReceivedToken>>>,
     columns: Option<Arc<Vec<Column>>>,
     result_set_index: Option<usize>,
+    /// An ERROR token was consumed without being yielded (skipped by
+    /// `forward_to_metadata`/`columns` or by the plain stream). The token
+    /// stream's trailing `Err(Error::Server)` then repeats *that* error, so a
+    /// [`QueryEventStream`] made from this stream must not drop it (DBerio fork).
+    skipped_error: bool,
 }
 
 impl<'a> Debug for QueryStream<'a> {
@@ -115,6 +120,7 @@ impl<'a> QueryStream<'a> {
             token_stream: token_stream.peekable(),
             columns: None,
             result_set_index: None,
+            skipped_error: false,
         }
     }
 
@@ -130,7 +136,8 @@ impl<'a> QueryStream<'a> {
 
             match item {
                 Some(ReceivedToken::NewResultset(_)) => break,
-                Some(_) => {
+                Some(token) => {
+                    self.skipped_error |= matches!(token, ReceivedToken::Error(_));
                     self.token_stream.try_next().await?;
                 }
                 None => break,
@@ -208,7 +215,8 @@ impl<'a> QueryStream<'a> {
                     Row(_) => {
                         break;
                     }
-                    _ => {
+                    other => {
+                        self.skipped_error |= matches!(other, ReceivedToken::Error(_));
                         self.token_stream.try_next().await?;
                         continue;
                     }
@@ -257,7 +265,7 @@ impl<'a> QueryStream<'a> {
     pub fn with_messages(self) -> QueryEventStream<'a> {
         QueryEventStream {
             inner: self,
-            first_yielded: None,
+            yielded_error: false,
         }
     }
 
@@ -464,6 +472,10 @@ impl<'a> QueryStream<'a> {
                 ReceivedToken::Error(error) if emit_messages => {
                     Poll::Ready(Some(Ok(QueryEvent::Error(error))))
                 }
+                ReceivedToken::Error(_) => {
+                    this.skipped_error = true;
+                    continue;
+                }
                 _ => continue,
             };
         }
@@ -531,13 +543,14 @@ pub enum DoneKind {
 /// Every ERROR token is yielded as [`QueryEvent::Error`] at its place in the
 /// stream, and the stream then **ends normally** (`None`) — the trailing
 /// `Err(Error::Server(first error))` that `QueryStream` ends with is not
-/// repeated when it is the error already yielded first. Transport, protocol
+/// repeated when that first error was the first event. Transport, protocol
 /// and timeout failures still end the stream with `Err`.
 ///
 /// A stream made from [`Client::query`] / [`Client::simple_query`] has already
 /// skipped every token before the first result set, errors included. Such an
 /// early error is never an event; it still arrives as the trailing
-/// `Err(Error::Server)`, so it is not lost. [`Client::simple_query_events`]
+/// `Err(Error::Server)`, so it is not lost — even when a later event carries
+/// an identical error (same number, text and line). [`Client::simple_query_events`]
 /// skips nothing and yields every error as an event.
 ///
 /// [`Client::query`]: crate::Client::query
@@ -555,12 +568,13 @@ pub enum DoneKind {
 /// [`Client::cancel_query`]: crate::Client::cancel_query
 pub struct QueryEventStream<'a> {
     inner: QueryStream<'a>,
-    /// The first ERROR token yielded as [`QueryEvent::Error`]. The token
-    /// stream's end-of-response `Err(Error::Server)` repeats the first error
-    /// it *decoded* — the same one unless the stream was created after tokens
-    /// were skipped (`query`/`simple_query`), in which case it differs and
-    /// must still be reported.
-    first_yielded: Option<TokenError>,
+    /// An ERROR token was yielded as [`QueryEvent::Error`]. The token stream's
+    /// end-of-response `Err(Error::Server)` repeats the first error it
+    /// *decoded*. That is the first yielded event unless an error was skipped
+    /// before this stream was made (`QueryStream::skipped_error`), in which
+    /// case the trailing `Err` is the skipped error and must still be
+    /// reported — even if a later error is byte-for-byte the same.
+    yielded_error: bool,
 }
 
 impl<'a> Debug for QueryEventStream<'a> {
@@ -578,15 +592,16 @@ impl<'a> Stream for QueryEventStream<'a> {
         let this = self.get_mut();
         match ready!(this.inner.poll_event(cx, true)) {
             Some(Ok(QueryEvent::Error(error))) => {
-                if this.first_yielded.is_none() {
-                    this.first_yielded = Some(error.clone());
-                }
+                this.yielded_error = true;
                 Poll::Ready(Some(Ok(QueryEvent::Error(error))))
             }
-            // The token stream re-reports the first ERROR token at the end of
-            // the response; drop it only if it is the one already yielded.
-            Some(Err(crate::Error::Server(error)))
-                if this.first_yielded.as_ref() == Some(&error) =>
+            // The token stream re-reports the first ERROR token it decoded at
+            // the end of the response; drop it only if that token was the
+            // first yielded event, i.e. nothing was skipped before. Decided by
+            // where the error came from, not by comparing values: a skipped
+            // error identical to a yielded one is still a separate error.
+            Some(Err(crate::Error::Server(_)))
+                if this.yielded_error && !this.inner.skipped_error =>
             {
                 Poll::Ready(None)
             }

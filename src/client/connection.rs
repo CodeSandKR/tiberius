@@ -49,8 +49,8 @@ use tracing::{event, Level};
 use winauth::{windows::NtlmSspiBuilder, NextBytes};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Read-buffer capacity above which a mostly empty buffer is reallocated after a
-/// token completes (DBerio fork, see `Connection::release_oversized_buffer`).
+/// Read-buffer length above which the buffer's allocation is released at the
+/// next token boundary (DBerio fork, see `Connection::buf_grown`).
 const RELEASE_BUFFER_ABOVE: usize = 1024 * 1024;
 
 /// A `Connection` is an abstraction between the [`Client`] and the server. It
@@ -98,6 +98,15 @@ where
     ///
     /// [`rewind_partial_token`]: Self::rewind_partial_token
     token_read: Option<usize>,
+    /// `buf` has held more than `RELEASE_BUFFER_ABOVE` bytes since it was last
+    /// reallocated (DBerio fork), so its allocation is at least that big — a
+    /// multi-megabyte token (a `varbinary(max)` row) is kept whole until it is
+    /// decoded. `BytesMut::capacity()` cannot tell this: after `split_to` it is
+    /// only the free room *behind* the read position, which is small when the
+    /// token ended near the end of the allocation. The next token boundary
+    /// (or `flush_stream`) moves what is left into a fresh buffer, so a
+    /// connection does not keep the largest value it ever read.
+    buf_grown: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Debug for Connection<S> {
@@ -191,6 +200,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             poisoned: false,
             command_desync: Arc::new(AtomicBool::new(false)),
             token_read: None,
+            buf_grown: false,
         };
 
         let fed_auth_required = matches!(config.auth, AuthMethod::AADToken(_));
@@ -504,28 +514,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// failed to decode): drop its bytes for good.
     pub(crate) fn end_token(&mut self) {
         if let Some(read) = self.token_read.take() {
-            let _ = self.buf.split_to(read);
-            self.release_oversized_buffer();
+            if !self.release_grown_buffer(read) {
+                let _ = self.buf.split_to(read);
+            }
         }
     }
 
-    /// A huge token (a multi-megabyte `varbinary(max)` row) grows `buf` to the
-    /// token's size, because its bytes are kept until it is decoded. `split_to`
-    /// keeps that allocation alive for the rest of the connection's life, so
-    /// once the token is gone and little is left, copy the rest into a fresh,
-    /// right-sized buffer and let the big allocation go.
-    fn release_oversized_buffer(&mut self) {
-        if self.buf.capacity() > RELEASE_BUFFER_ABOVE
-            && self.buf.len() <= RELEASE_BUFFER_ABOVE / 4
-        {
-            self.buf = BytesMut::from(&self.buf[..]);
+    /// Drops the first `from` bytes of `buf`. If the buffer grew past
+    /// `RELEASE_BUFFER_ABOVE` (see `buf_grown`) and little is left after
+    /// them, the rest is copied into a fresh, right-sized buffer so the big
+    /// allocation is freed; returns `false` (nothing done) otherwise.
+    ///
+    /// The decision rests on how much the buffer *held* — every token larger
+    /// than the threshold sets `buf_grown` — never on `capacity()`.
+    fn release_grown_buffer(&mut self, from: usize) -> bool {
+        if self.buf_grown && self.buf.len() - from <= RELEASE_BUFFER_ABOVE / 4 {
+            self.buf = BytesMut::from(&self.buf[from..]);
+            self.buf_grown = false;
+            true
+        } else {
+            false
         }
     }
 
-    /// Capacity of the read buffer (tests only — see `release_oversized_buffer`).
+    /// The read buffer's allocation is at least `bytes` long (tests only).
+    /// Unlike `capacity()` this sees the whole allocation, including the part
+    /// before the read position (`try_reclaim` succeeds without allocating
+    /// only if the allocation it owns is big enough).
     #[cfg(test)]
-    pub(crate) fn buffer_capacity(&self) -> usize {
-        self.buf.capacity()
+    pub(crate) fn buffer_holds(&mut self, bytes: usize) -> bool {
+        let len = self.buf.len();
+        self.buf.try_reclaim(bytes.saturating_sub(len))
     }
 
     /// Moves the read position back to the first byte of a token whose decode
@@ -556,7 +575,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         // (the lost bytes belonged to a packet we are discarding anyway).
         self.buf.truncate(0);
         self.token_read = None;
-        self.release_oversized_buffer();
+        self.release_grown_buffer(0);
 
         if self.flushed {
             return Ok(());
@@ -976,6 +995,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     poisoned: false,
                     command_desync,
                     token_read: None,
+                    buf_grown: false,
                 })
             }
         }
@@ -1023,6 +1043,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             poisoned,
             command_desync: Arc::new(AtomicBool::new(false)),
             token_read: None,
+            buf_grown: false,
         }
     }
 
@@ -1330,6 +1351,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> futures_util::io::AsyncRead for C
                     Ok(packet) => {
                         let (_, payload) = packet.into_parts();
                         this.buf.extend(payload);
+                        this.buf_grown |= this.buf.len() > RELEASE_BUFFER_ABOVE;
 
                         if this.buf.len() - start >= size {
                             break;

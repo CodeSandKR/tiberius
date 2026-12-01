@@ -502,6 +502,70 @@ async fn an_error_skipped_before_with_messages_still_surfaces() {
     assert_eq!(trailing, Some(8134), "the skipped first error is not lost");
 }
 
+/// `SELECT 1/0; SELECT 42; SELECT 1/0` on one line: the skipped first error and
+/// the later event are byte-for-byte the same ERROR token. The trailing `Err`
+/// is still the skipped one and must not be taken for the event (T001-r2
+/// L-r2-1 — a value comparison dropped it, losing one of the two errors).
+#[tokio::test]
+async fn a_skipped_error_identical_to_a_later_event_still_surfaces() {
+    let (mut client, server) = client();
+    let divide = error(8134, "Divide by zero error encountered.");
+    server.serve(&packet(
+        &concat(&[
+            &divide,
+            &done(DONE_MORE | DONE_ERROR, 0),
+            &int_metadata("n"),
+            &int_row(42),
+            &done(DONE_MORE | DONE_COUNT, 1),
+            &divide,
+            &done(DONE_ERROR, 0),
+        ]),
+        true,
+    ));
+
+    let mut stream = client.simple_query("…").await.unwrap().with_messages();
+    let mut event_errors = Vec::new();
+    let mut trailing = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(QueryEvent::Error(error)) => event_errors.push(error.code()),
+            Ok(_) => {}
+            Err(error) => trailing = error.code(),
+        }
+    }
+    assert_eq!(event_errors, vec![8134]);
+    assert_eq!(trailing, Some(8134), "both divide-by-zero errors are reported");
+}
+
+/// The same identical pair through `simple_query_events`, which skips nothing:
+/// the trailing repeat of the first event is dropped as before.
+#[tokio::test]
+async fn identical_errors_without_skipping_are_two_events_and_no_trailing_err() {
+    let (mut client, server) = client();
+    let divide = error(8134, "Divide by zero error encountered.");
+    server.serve(&packet(
+        &concat(&[
+            &divide,
+            &done(DONE_MORE | DONE_ERROR, 0),
+            &divide,
+            &done(DONE_ERROR, 0),
+        ]),
+        true,
+    ));
+
+    let stream = client.simple_query_events("…").await.unwrap();
+    let items: Vec<_> = stream.collect().await;
+    let errors: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            Ok(QueryEvent::Error(error)) => Some(error.code()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, vec![8134, 8134]);
+    assert!(items.iter().all(Result::is_ok), "no trailing Err: {items:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Large values (PLP) spanning many packets
 // ---------------------------------------------------------------------------
@@ -540,64 +604,140 @@ fn packets(payload: &[u8], size: usize, last: bool) -> Vec<u8> {
         .collect()
 }
 
-const BIG: usize = 4 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+const BIG: usize = 4 * MIB;
+
+/// Value sizes for the buffer-release tests. `capacity()` after `split_to` is
+/// only the room left behind the read position, so a value ending near the end
+/// of its (power-of-two) allocation used to look small and keep the whole
+/// allocation: 7 MiB, 7.5 MiB, 3.88 MiB and 1.86 MiB all did (T001-r2 M-r2-1).
+const SIZES: [usize; 5] = [BIG, 7 * MIB, 7 * MIB + MIB / 2, 4_068_474, 1_950_351];
+
+/// The connection's read buffer no longer holds a multi-megabyte allocation.
+/// Looks at the whole allocation (`try_reclaim`), not at `capacity()`.
+fn assert_released(client: &mut Client<FakeServer>, what: &str) {
+    assert!(
+        !client.connection.buffer_holds(MIB),
+        "{what}: the read buffer still holds a large allocation"
+    );
+}
 
 #[tokio::test]
 async fn cancel_in_the_middle_of_a_value_spanning_many_packets() {
-    let (mut client, server) = client();
-    let value: Vec<u8> = (0..BIG).map(|i| (i % 251) as u8).collect();
-    let row = plp_row(&value, 8000);
-    let message = concat(&[&varbinary_max_metadata("blob"), &row, &done(DONE_ATTN, 0)]);
-    let all = packets(&message, 4088, true);
-    // About a third of the packets now: the row is cut many chunks in.
-    let packet_len = 4088 + 8;
-    let cut = (all.len() / packet_len / 3) * packet_len;
-    server.serve(&all[..cut]);
-    server.answer_attention_with(&all[cut..]);
+    for size in SIZES {
+        let (mut client, server) = client();
+        let value: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let row = plp_row(&value, 8000);
+        let message = concat(&[&varbinary_max_metadata("blob"), &row, &done(DONE_ATTN, 0)]);
+        let all = packets(&message, 4088, true);
+        // About a third of the packets now: the row is cut many chunks in.
+        let packet_len = 4088 + 8;
+        let cut = (all.len() / packet_len / 3) * packet_len;
+        server.serve(&all[..cut]);
+        server.answer_attention_with(&all[cut..]);
 
-    let mut stream = client.simple_query_events("SELECT blob FROM t").await.unwrap();
-    assert!(matches!(
-        poll_now(&mut stream),
-        Some(Some(Ok(QueryEvent::Item(QueryItem::Metadata(_)))))
-    ));
-    assert!(poll_now(&mut stream).is_none(), "the value is still arriving");
-    drop(stream);
-    assert!(client.connection.is_mid_token());
+        let mut stream = client.simple_query_events("SELECT blob FROM t").await.unwrap();
+        assert!(matches!(
+            poll_now(&mut stream),
+            Some(Some(Ok(QueryEvent::Item(QueryItem::Metadata(_)))))
+        ));
+        assert!(poll_now(&mut stream).is_none(), "the value is still arriving");
+        drop(stream);
+        assert!(client.connection.is_mid_token());
 
-    let ack = client.connection.cancel_request().await.unwrap();
-    assert!(ack.row_count().is_none());
-    assert!(
-        client.connection.buffer_capacity() < 1024 * 1024,
-        "the multi-megabyte buffer is released once the token is gone"
-    );
+        let ack = client.connection.cancel_request().await.unwrap();
+        assert!(ack.row_count().is_none());
+        assert_released(&mut client, &format!("{size} bytes, after the cancel"));
 
-    server.serve(&select_42());
-    expect_42(&mut client).await;
+        server.serve(&select_42());
+        expect_42(&mut client).await;
+    }
+}
+
+/// A stream dropped in the middle of a huge value and *not* cancelled: the next
+/// request's `flush_stream` drains the rest of the response and must also let
+/// the grown buffer go (no token boundary is reached on this path).
+#[tokio::test]
+async fn dropping_a_huge_value_without_cancel_does_not_keep_its_buffer() {
+    for size in SIZES {
+        let (mut client, server) = client();
+        let value: Vec<u8> = (0..size).map(|i| (i % 249) as u8).collect();
+        let message = concat(&[
+            &varbinary_max_metadata("blob"),
+            &plp_row(&value, 8000),
+            &done(DONE_COUNT, 1),
+        ]);
+        let all = packets(&message, 4088, true);
+        let packet_len = 4088 + 8;
+        let cut = (all.len() / packet_len * 2 / 3) * packet_len;
+        server.serve(&all[..cut]);
+
+        let mut stream = client.simple_query_events("SELECT blob FROM t").await.unwrap();
+        assert!(matches!(
+            poll_now(&mut stream),
+            Some(Some(Ok(QueryEvent::Item(QueryItem::Metadata(_)))))
+        ));
+        assert!(poll_now(&mut stream).is_none(), "the value is still arriving");
+        drop(stream);
+
+        server.serve(&all[cut..]);
+        client.connection.flush_stream().await.unwrap();
+        assert_released(&mut client, &format!("{size} bytes, after flush_stream"));
+
+        server.serve(&select_42());
+        expect_42(&mut client).await;
+    }
 }
 
 #[tokio::test]
 async fn reading_a_huge_value_does_not_keep_its_buffer() {
-    let (mut client, server) = client();
-    let value: Vec<u8> = (0..BIG).map(|i| (i % 253) as u8).collect();
-    let message = concat(&[
-        &varbinary_max_metadata("blob"),
-        &plp_row(&value, 8000),
-        &done(DONE_COUNT, 1),
-    ]);
-    server.serve(&packets(&message, 4088, true));
+    for size in SIZES {
+        let (mut client, server) = client();
+        let value: Vec<u8> = (0..size).map(|i| (i % 253) as u8).collect();
+        let message = concat(&[
+            &varbinary_max_metadata("blob"),
+            &plp_row(&value, 8000),
+            &done(DONE_COUNT, 1),
+        ]);
+        server.serve(&packets(&message, 4088, true));
 
-    let stream = client.simple_query_events("SELECT blob FROM t").await.unwrap();
-    let events: Vec<QueryEvent> = stream.try_collect().await.unwrap();
-    let got = events.iter().find_map(|event| match event {
-        QueryEvent::Item(QueryItem::Row(row)) => row.get::<&[u8], _>(0).map(<[u8]>::len),
-        _ => None,
-    });
-    assert_eq!(got, Some(BIG));
-    assert!(
-        client.connection.buffer_capacity() < 1024 * 1024,
-        "capacity {} kept after the value was decoded",
-        client.connection.buffer_capacity()
-    );
+        let stream = client.simple_query_events("SELECT blob FROM t").await.unwrap();
+        let events: Vec<QueryEvent> = stream.try_collect().await.unwrap();
+        let got = events.iter().find_map(|event| match event {
+            QueryEvent::Item(QueryItem::Row(row)) => row.get::<&[u8], _>(0).map(<[u8]>::len),
+            _ => None,
+        });
+        assert_eq!(got, Some(size));
+        assert_released(&mut client, &format!("{size} bytes, right after the value"));
+
+        // Small requests afterwards fit in whatever is left and never grow the
+        // buffer again — the release must not depend on a later reallocation.
+        for _ in 0..20 {
+            server.serve(&select_42());
+            expect_42(&mut client).await;
+        }
+        assert_released(&mut client, &format!("{size} bytes, after 20 small queries"));
+    }
+}
+
+/// The release check itself sees a kept allocation (guards `assert_released`
+/// against passing vacuously).
+#[tokio::test]
+async fn a_buffer_that_held_a_huge_token_is_seen_as_held_until_released() {
+    use crate::SqlReadBytes;
+
+    let server = FakeServer::default();
+    let payload = vec![7u8; 3 * MIB];
+    server.serve(&packets(&payload, 4088, true));
+    let mut conn = Connection::test_over(server, false);
+
+    conn.begin_token();
+    let mut sink = vec![0u8; 3 * MIB - 16];
+    futures_util::AsyncReadExt::read_exact(&mut conn, &mut sink).await.unwrap();
+    assert!(conn.buffer_holds(MIB), "mid-token the allocation is large");
+    conn.end_token();
+    assert!(!conn.buffer_holds(MIB), "the token ended: released");
+    assert_eq!(conn.read_u8().await.unwrap(), 7, "the rest is kept");
 }
 
 // ---------------------------------------------------------------------------
